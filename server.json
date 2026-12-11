@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/spoolctl",
+  "title": "SpoolCtl (Webhook Queue CLI)",
+  "description": "SpoolHook webhook queue manager, behind-NAT long-poll pull worker, DLQ replay & MCP server.",
+  "version": "0.1.1",
+  "websiteUrl": "https://spoolhook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/spoolctl",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/spoolctl:0.1.1",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
