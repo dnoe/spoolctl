@@ -54,7 +54,7 @@ func VerifySpoolHook(secret, header string, body []byte, now time.Time, maxAge t
 		}
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
-	if err != nil || len(sigs) == 0 {
+	if err != nil || ts <= 0 || len(sigs) == 0 {
 		return ErrInvalidSignature
 	}
 	if maxAge > 0 {

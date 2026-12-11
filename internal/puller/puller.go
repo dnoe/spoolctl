@@ -183,25 +183,27 @@ func forwardOne(ctx context.Context, cli *http.Client, cfg Config, ev client.Lea
 		return err
 	}
 	for k, v := range ev.Headers {
-		if strings.EqualFold(k, "host") || strings.EqualFold(k, "content-length") {
+		if !isAllowedForwardedHeader(k) {
 			continue
 		}
-		req.Header.Set(k, v)
+		req.Header.Set(k, sanitizeHeaderValue(v))
 	}
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
 	for k, v := range cfg.ExtraHeaders {
-		req.Header.Set(k, v)
+		req.Header.Set(k, sanitizeHeaderValue(v))
 	}
 	req.Header.Set("X-SpoolHook-Event-Id", ev.EventID)
 	req.Header.Set("X-SpoolHook-Queue-Id", ev.QueueID)
 	req.Header.Set("X-SpoolHook-Delivery-Attempt", strconv.Itoa(ev.AttemptCount))
 	if ev.OrderingKey != "" {
-		req.Header.Set("X-SpoolHook-Ordering-Key", ev.OrderingKey)
+		req.Header.Set("X-SpoolHook-Ordering-Key", sanitizeHeaderValue(ev.OrderingKey))
 	}
 	if cfg.ForwardSecret != "" {
-		req.Header.Set("X-SpoolHook-Signature", sig.SignSpoolHook(cfg.ForwardSecret, time.Now().Unix(), body))
+		sigVal := sig.SignSpoolHook(cfg.ForwardSecret, time.Now().Unix(), body)
+		req.Header.Set("X-SpoolHook-Signature", sigVal)
+		req.Header.Set("X-Hook-Signature", sigVal)
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -213,4 +215,27 @@ func forwardOne(ctx context.Context, cli *http.Client, cfg Config, ev client.Lea
 		return nil
 	}
 	return fmt.Errorf("target HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+}
+
+func isAllowedForwardedHeader(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "" || strings.ContainsAny(lk, "\r\n:") {
+		return false
+	}
+	if lk == "content-type" || lk == "x-github-event" || lk == "x-shopify-topic" {
+		return true
+	}
+	if strings.HasPrefix(lk, "x-hook-") && lk != "x-hook-signature" {
+		return true
+	}
+	return false
+}
+
+func sanitizeHeaderValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, v)
 }

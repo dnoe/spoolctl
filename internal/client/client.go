@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,9 +15,10 @@ import (
 )
 
 type Client struct {
-	BaseURL    string
-	APIKey     string
-	HTTPClient *http.Client
+	BaseURL           string
+	APIKey            string
+	AllowInsecureHTTP bool
+	HTTPClient        *http.Client
 }
 
 type PullRequest struct {
@@ -130,7 +132,32 @@ func (c *Client) DeleteDLQ(ctx context.Context, queueID, eventID string) error {
 	return c.doJSON(ctx, http.MethodDelete, path, nil, nil)
 }
 
+func (c *Client) validateBaseURL() error {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("invalid SPOOLHOOK_URL base URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if c.AllowInsecureHTTP {
+			return nil
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+		return errors.New("refusing to send Bearer API key over non-HTTPS non-loopback URL (pass --allow-insecure-http to override)")
+	default:
+		return fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, in any, out any) error {
+	if err := c.validateBaseURL(); err != nil {
+		return err
+	}
 	var bodyReader io.Reader
 	if in != nil {
 		raw, err := json.Marshal(in)

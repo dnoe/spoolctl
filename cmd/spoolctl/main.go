@@ -112,6 +112,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 	visTimeout := fs.Int("visibility-timeout", 60, "Lease visibility timeout seconds")
 	retryDelay := fs.Int64("retry-delay", 15, "Nack delay seconds on target failure")
 	once := fs.Bool("once", false, "Pull one cycle and exit once drained")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	var hdrs headerFlags
 	fs.Var(&hdrs, "header", "Extra header Key:Value forwarded to target (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -133,6 +134,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cli := client.New(*apiURL, *apiKey)
+	cli.AllowInsecureHTTP = *allowInsecure
 	st, err := puller.Run(ctx, puller.Config{
 		Client:            cli,
 		QueueID:           *queueID,
@@ -168,6 +170,7 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 	queueID := fs.String("queue", "", "Queue ID")
 	limit := fs.Int("limit", 50, "Max items to list")
 	eventID := fs.String("event", "", "Event ID (for delete or single replay)")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -178,6 +181,7 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cli := client.New(*apiURL, *apiKey)
+	cli.AllowInsecureHTTP = *allowInsecure
 	switch sub {
 	case "list":
 		items, err := cli.ListDLQ(ctx, *queueID, *limit)
@@ -314,6 +318,7 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 	preset := fs.String("preset", "spoolhook", "Signature preset")
 	secret := fs.String("secret", "", "Webhook secret")
 	sigHeader := fs.String("sig", "", "Signature header value")
+	maxAge := fs.Duration("max-age", 300*time.Second, "Maximum signature timestamp age (0 disables age check)")
 	data := fs.String("data", "", "Raw payload string")
 	inputFile := fs.String("input", "", "Read payload from file")
 	if err := fs.Parse(args); err != nil {
@@ -328,7 +333,7 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "read input: %v\n", err)
 		return 1
 	}
-	if err := sig.VerifyHeader(*preset, *secret, *sigHeader, body, time.Now(), 0); err != nil {
+	if err := sig.VerifyHeader(*preset, *secret, *sigHeader, body, time.Now(), *maxAge); err != nil {
 		_ = json.NewEncoder(out).Encode(map[string]any{"valid": false, "error": err.Error()})
 		return 1
 	}
@@ -343,5 +348,13 @@ func readInputBytes(inline, path string, stdin io.Reader) ([]byte, error) {
 	if strings.TrimSpace(path) != "" {
 		return os.ReadFile(path)
 	}
-	return io.ReadAll(io.LimitReader(stdin, 4<<20))
+	const maxStdin = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(stdin, maxStdin+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxStdin {
+		return nil, fmt.Errorf("stdin payload exceeds %d bytes", maxStdin)
+	}
+	return b, nil
 }

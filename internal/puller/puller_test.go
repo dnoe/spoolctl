@@ -22,7 +22,21 @@ func TestPullForwardAckAndNack(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(client.PullResponse{
 				Events: []client.LeasedEvent{
-					{EventID: "evt_ok", QueueID: "q_1", AttemptCount: 1, LeaseToken: "tok_ok", Body: json.RawMessage(`{"ok":true}`)},
+					{
+						EventID:      "evt_ok",
+						QueueID:      "q_1",
+						AttemptCount: 1,
+						LeaseToken:   "tok_ok",
+						Headers: map[string]string{
+							"Authorization":      "Bearer stolen",
+							"Cookie":             "session=evil",
+							"X-Forwarded-For":    "1.2.3.4",
+							"X-Hook-Signature":   "t=1,v1=stale",
+							"X-Hook-Dedupe-Key":  "po-1",
+							"X-GitHub-Event":     "push",
+						},
+						Body: json.RawMessage(`{"ok":true}`),
+					},
 					{EventID: "evt_fail", QueueID: "q_1", AttemptCount: 1, LeaseToken: "tok_fail", Body: json.RawMessage(`{"ok":false}`)},
 				},
 			})
@@ -39,7 +53,15 @@ func TestPullForwardAckAndNack(t *testing.T) {
 	defer spoolSrv.Close()
 
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-SpoolHook-Event-Id") == "evt_ok" && r.Header.Get("X-SpoolHook-Signature") != "" {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Forwarded-For") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("X-SpoolHook-Event-Id") == "evt_ok" &&
+			r.Header.Get("X-SpoolHook-Signature") != "" &&
+			r.Header.Get("X-Hook-Signature") == r.Header.Get("X-SpoolHook-Signature") &&
+			r.Header.Get("X-Hook-Dedupe-Key") == "po-1" &&
+			r.Header.Get("X-GitHub-Event") == "push" {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

@@ -1,6 +1,8 @@
 package sig
 
 import (
+	"fmt"
+	"math"
 	"net/http"
 	"testing"
 	"time"
@@ -24,5 +26,11 @@ func TestPresetsRoundTrip(t *testing.T) {
 		if err := VerifyRequest(p, "wrong", h, body, now, 5*time.Minute); err == nil {
 			t.Fatalf("expected failure for wrong secret on %s", p)
 		}
+	}
+
+	// Reject ts <= 0 / math.MinInt64 overflow vector
+	negVal := SignSpoolHook(secret, now.Unix()+math.MinInt64, body)
+	if err := VerifyHeader(PresetSpoolHook, secret, negVal, body, now, 5*time.Minute); err == nil {
+		t.Fatalf("expected negative overflowing timestamp %q to fail verification", fmt.Sprint(negVal))
 	}
 }
