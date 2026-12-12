@@ -108,14 +108,22 @@ func runPull(args []string, out, errOut io.Writer) int {
 	forwardURL := fs.String("forward", "", "Local/target HTTP URL to forward webhooks to")
 	forwardSecret := fs.String("forward-secret", "", "Optional HMAC secret for re-signing forwarded requests")
 	conc := fs.Int("concurrency", 4, "Concurrent forward workers")
-	waitSec := fs.Int("wait-sec", 20, "Long-poll wait seconds (1-25)")
+	waitSec := fs.Int("wait-sec", 20, "Long-poll wait seconds (0-25)")
 	visTimeout := fs.Int("visibility-timeout", 60, "Lease visibility timeout seconds")
 	retryDelay := fs.Int64("retry-delay", 15, "Nack delay seconds on target failure")
-	once := fs.Bool("once", false, "Pull one cycle and exit once drained")
+	once := fs.Bool("once", false, "Pull until queue is drained and exit")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	var hdrs headerFlags
 	fs.Var(&hdrs, "header", "Extra header Key:Value forwarded to target (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "pull: unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+	if *waitSec < 0 || *waitSec > 25 {
+		fmt.Fprintln(errOut, "pull: --wait-sec must be between 0 and 25")
 		return 2
 	}
 	if strings.TrimSpace(*queueID) == "" || strings.TrimSpace(*forwardURL) == "" || strings.TrimSpace(*apiKey) == "" {
@@ -169,9 +177,14 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 	apiKey := fs.String("api-key", envOr("SPOOLHOOK_API_KEY", ""), "SpoolHook API key")
 	queueID := fs.String("queue", "", "Queue ID")
 	limit := fs.Int("limit", 50, "Max items to list")
-	eventID := fs.String("event", "", "Event ID (for delete or single replay)")
+	eventID := fs.String("event", "", "Event ID (for delete or replay; comma-separated for replay)")
+	replayAll := fs.Bool("all", false, "Replay all events in the DLQ (for replay)")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "dlq %s: unexpected positional arguments: %v\n", sub, fs.Args())
 		return 2
 	}
 	if strings.TrimSpace(*queueID) == "" || strings.TrimSpace(*apiKey) == "" {
@@ -193,8 +206,18 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 		return 0
 	case "replay":
 		var ids []string
-		if strings.TrimSpace(*eventID) != "" {
-			ids = strings.Split(strings.TrimSpace(*eventID), ",")
+		for _, part := range strings.Split(*eventID, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				ids = append(ids, p)
+			}
+		}
+		if *replayAll && len(ids) > 0 {
+			fmt.Fprintln(errOut, "dlq replay: cannot combine --all with --event")
+			return 2
+		}
+		if !*replayAll && len(ids) == 0 {
+			fmt.Fprintln(errOut, "dlq replay requires --event <id[,id...]> or --all")
+			return 2
 		}
 		n, err := cli.ReplayDLQ(ctx, *queueID, ids)
 		if err != nil {
@@ -232,6 +255,10 @@ func runSend(args []string, in io.Reader, out, errOut io.Writer) int {
 	data := fs.String("data", "", "JSON payload string (or omit to read stdin)")
 	inputFile := fs.String("input", "", "Read JSON payload from file")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "send: unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 	if strings.TrimSpace(*targetURL) == "" {
@@ -290,6 +317,10 @@ func runDedupeTest(args []string, in io.Reader, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "dedupe-test: unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
 	if strings.TrimSpace(*expr) == "" {
 		fmt.Fprintln(errOut, "dedupe-test requires --expr")
 		return 2
@@ -322,6 +353,10 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 	data := fs.String("data", "", "Raw payload string")
 	inputFile := fs.String("input", "", "Read payload from file")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "verify: unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 	if strings.TrimSpace(*secret) == "" || strings.TrimSpace(*sigHeader) == "" {

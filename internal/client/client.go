@@ -23,7 +23,7 @@ type Client struct {
 
 type PullRequest struct {
 	MaxEvents         int `json:"max_events,omitempty"`
-	WaitSec           int `json:"wait_sec,omitempty"`
+	WaitSec           int `json:"wait_sec"`
 	VisibilityTimeout int `json:"visibility_timeout_sec,omitempty"`
 }
 

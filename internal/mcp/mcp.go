@@ -21,7 +21,7 @@ type rpcReq struct {
 
 type rpcResp struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
@@ -43,10 +43,10 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 		}
 		var req rpcReq
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+			_ = enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
 			continue
 		}
-		if len(req.ID) == 0 && strings.HasPrefix(req.Method, "notifications/") {
+		if len(req.ID) == 0 {
 			continue
 		}
 		resp := handle(req, version)
@@ -59,6 +59,8 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 
 func handle(req rpcReq, version string) rpcResp {
 	switch req.Method {
+	case "ping":
+		return rpcResp{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "initialize":
 		return rpcResp{
 			JSONRPC: "2.0",

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dnoe/spoolctl/internal/client"
@@ -59,8 +60,11 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		batch = 32
 	}
 	waitSec := cfg.WaitSec
-	if waitSec <= 0 {
+	if waitSec < 0 {
 		waitSec = 20
+	}
+	if waitSec > 25 {
+		waitSec = 25
 	}
 	vis := cfg.VisibilityTimeout
 	if vis <= 0 {
@@ -83,7 +87,14 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		log = slog.Default()
 	}
 
-	sem := make(chan struct{}, conc)
+	var inFlight atomic.Int64
+	slotFreed := make(chan struct{}, 1)
+	notifySlot := func() {
+		select {
+		case slotFreed <- struct{}{}:
+		default:
+		}
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -91,8 +102,26 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		if ctx.Err() != nil {
 			break
 		}
+		var free int
+		for {
+			if ctx.Err() != nil {
+				break
+			}
+			free = conc - int(inFlight.Load())
+			if free > 0 {
+				break
+			}
+			select {
+			case <-slotFreed:
+			case <-ctx.Done():
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		reqMax := min(batch, free)
 		events, err := cfg.Client.Pull(ctx, cfg.QueueID, client.PullRequest{
-			MaxEvents:         batch,
+			MaxEvents:         reqMax,
 			WaitSec:           waitSec,
 			VisibilityTimeout: vis,
 		})
@@ -112,7 +141,14 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		}
 		if len(events) == 0 {
 			if cfg.Once {
-				break
+				if inFlight.Load() == 0 {
+					break
+				}
+				select {
+				case <-slotFreed:
+				case <-ctx.Done():
+				}
+				continue
 			}
 			continue
 		}
@@ -120,11 +156,18 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 			mu.Lock()
 			st.Pulled++
 			mu.Unlock()
-			sem <- struct{}{}
+			inFlight.Add(1)
 			wg.Add(1)
 			go func(ev client.LeasedEvent) {
 				defer wg.Done()
-				defer func() { <-sem }()
+				defer func() {
+					inFlight.Add(-1)
+					notifySlot()
+				}()
+				if ev.LeaseExpires > 0 && time.Now().Unix() >= ev.LeaseExpires-2 {
+					log.Warn("skipping event with expired lease", "event_id", ev.EventID, "lease_expires_at", ev.LeaseExpires)
+					return
+				}
 				// Use a fresh bounded context for forwarding & ack/nack so graceful shutdown drains in-flight work.
 				opCtx, cancel := context.WithTimeout(context.Background(), fwdTimeout+5*time.Second)
 				defer cancel()
@@ -157,10 +200,6 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				st.Nacked++
 				mu.Unlock()
 			}(ev)
-		}
-		wg.Wait()
-		if cfg.Once {
-			break
 		}
 	}
 	wg.Wait()

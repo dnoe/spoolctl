@@ -46,3 +46,40 @@ func TestMCPServe(t *testing.T) {
 		t.Fatalf("expected stale timestamp to fail verify_signature by default")
 	}
 }
+
+func TestMCPJSONRPCCompliance(t *testing.T) {
+	in := strings.NewReader(strings.Join([]string{
+		`{"jsonrpc":"2.0","id":10,"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"initialized"}`,
+		`{"jsonrpc":"2.0","method":"notifications/cancelled"}`,
+		`{not-valid-json`,
+	}, "\n"))
+	var out bytes.Buffer
+	if err := Serve(in, &out, "0.1.0"); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly 2 responses (ping and -32700 parse error; 0 responses for notifications), got %d: %s", len(lines), out.String())
+	}
+
+	var pingResp map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &pingResp); err != nil {
+		t.Fatal(err)
+	}
+	if pingResp["id"] != float64(10) || pingResp["error"] != nil {
+		t.Fatalf("unexpected ping response: %s", lines[0])
+	}
+
+	if !strings.Contains(lines[1], `"id":null`) {
+		t.Fatalf("parse error -32700 missing explicit \"id\":null: %s", lines[1])
+	}
+	var errResp map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	errObj, ok := errResp["error"].(map[string]any)
+	if !ok || errObj["code"] != float64(-32700) {
+		t.Fatalf("unexpected parse error response: %s", lines[1])
+	}
+}
