@@ -1,21 +1,18 @@
 package puller
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dnoe/spoolctl/internal/client"
-	"github.com/dnoe/spoolctl/internal/sig"
+	"github.com/dnoe/spoolctl/internal/sink"
 )
 
 type Config struct {
@@ -24,6 +21,7 @@ type Config struct {
 	ForwardURL        string
 	ForwardSecret     string
 	ExtraHeaders      map[string]string
+	Sink              sink.Sink // optional custom destination (DirSink, SQLSink, etc.); defaults to HTTPSink using ForwardURL
 	Concurrency       int
 	MaxBatch          int
 	WaitSec           int
@@ -42,11 +40,35 @@ type Stats struct {
 	Errors int64
 }
 
-// Run polls the SpoolHook queue and forwards events to Config.ForwardURL until ctx is canceled (or Once drains).
+// Run polls the SpoolHook queue and delivers events to Config.Sink (or HTTPSink using Config.ForwardURL) until ctx is canceled (or Once drains).
 func Run(ctx context.Context, cfg Config) (Stats, error) {
 	var st Stats
-	if cfg.Client == nil || strings.TrimSpace(cfg.QueueID) == "" || strings.TrimSpace(cfg.ForwardURL) == "" {
-		return st, fmt.Errorf("client, queue ID, and forward URL are required")
+	if cfg.Client == nil || strings.TrimSpace(cfg.QueueID) == "" {
+		return st, fmt.Errorf("client and queue ID are required")
+	}
+	fwdTimeout := cfg.ForwardTimeout
+	if fwdTimeout <= 0 {
+		fwdTimeout = 15 * time.Second
+	}
+	fwdCli := cfg.ForwardClient
+	if fwdCli == nil {
+		fwdCli = &http.Client{Timeout: fwdTimeout}
+	}
+	dst := cfg.Sink
+	if dst == nil {
+		if strings.TrimSpace(cfg.ForwardURL) == "" {
+			return st, fmt.Errorf("forward URL or Sink is required")
+		}
+		var err error
+		dst, err = sink.NewHTTPSink(sink.HTTPConfig{
+			TargetURL:     cfg.ForwardURL,
+			ForwardSecret: cfg.ForwardSecret,
+			ExtraHeaders:  cfg.ExtraHeaders,
+			Client:        fwdCli,
+		})
+		if err != nil {
+			return st, err
+		}
 	}
 	conc := cfg.Concurrency
 	if conc <= 0 {
@@ -73,14 +95,6 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	retryDelay := cfg.RetryDelaySec
 	if retryDelay <= 0 {
 		retryDelay = 15
-	}
-	fwdTimeout := cfg.ForwardTimeout
-	if fwdTimeout <= 0 {
-		fwdTimeout = 15 * time.Second
-	}
-	fwdCli := cfg.ForwardClient
-	if fwdCli == nil {
-		fwdCli = &http.Client{Timeout: fwdTimeout}
 	}
 	log := cfg.Log
 	if log == nil {
@@ -171,7 +185,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				// Use a fresh bounded context for forwarding & ack/nack so graceful shutdown drains in-flight work.
 				opCtx, cancel := context.WithTimeout(context.Background(), fwdTimeout+5*time.Second)
 				defer cancel()
-				fwdErr := forwardOne(opCtx, fwdCli, cfg, ev)
+				fwdErr := deliverOne(opCtx, dst, ev)
 				if fwdErr == nil {
 					if ackErr := cfg.Client.Ack(opCtx, cfg.QueueID, ev.LeaseToken); ackErr != nil {
 						log.Warn("ack failed", "event_id", ev.EventID, "err", ackErr)
@@ -206,7 +220,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	return st, nil
 }
 
-func forwardOne(ctx context.Context, cli *http.Client, cfg Config, ev client.LeasedEvent) error {
+func deliverOne(ctx context.Context, dst sink.Sink, ev client.LeasedEvent) error {
 	var body []byte
 	if ev.BodyBase64 != "" {
 		decoded, err := base64.StdEncoding.DecodeString(ev.BodyBase64)
@@ -217,64 +231,16 @@ func forwardOne(ctx context.Context, cli *http.Client, cfg Config, ev client.Lea
 	} else {
 		body = []byte(ev.Body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.ForwardURL, bytes.NewReader(body))
-	if err != nil {
-		return err
+	meta := sink.EventMeta{
+		EventID:      ev.EventID,
+		QueueID:      ev.QueueID,
+		AttemptCount: ev.AttemptCount,
+		OrderingKey:  ev.OrderingKey,
+		CreatedAt:    ev.CreatedAt,
+		Headers:      ev.Headers,
 	}
-	for k, v := range ev.Headers {
-		if !isAllowedForwardedHeader(k) {
-			continue
-		}
-		req.Header.Set(k, sanitizeHeaderValue(v))
+	if ev.Headers != nil {
+		meta.DedupeKey = ev.Headers["X-Hook-Dedupe-Key"]
 	}
-	if req.Header.Get("Content-Type") == "" {
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	}
-	for k, v := range cfg.ExtraHeaders {
-		req.Header.Set(k, sanitizeHeaderValue(v))
-	}
-	req.Header.Set("X-SpoolHook-Event-Id", ev.EventID)
-	req.Header.Set("X-SpoolHook-Queue-Id", ev.QueueID)
-	req.Header.Set("X-SpoolHook-Delivery-Attempt", strconv.Itoa(ev.AttemptCount))
-	if ev.OrderingKey != "" {
-		req.Header.Set("X-SpoolHook-Ordering-Key", sanitizeHeaderValue(ev.OrderingKey))
-	}
-	if cfg.ForwardSecret != "" {
-		sigVal := sig.SignSpoolHook(cfg.ForwardSecret, time.Now().Unix(), body)
-		req.Header.Set("X-SpoolHook-Signature", sigVal)
-		req.Header.Set("X-Hook-Signature", sigVal)
-	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
-	}
-	return fmt.Errorf("target HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-}
-
-func isAllowedForwardedHeader(k string) bool {
-	lk := strings.ToLower(strings.TrimSpace(k))
-	if lk == "" || strings.ContainsAny(lk, "\r\n:") {
-		return false
-	}
-	if lk == "content-type" || lk == "x-github-event" || lk == "x-shopify-topic" {
-		return true
-	}
-	if strings.HasPrefix(lk, "x-hook-") && lk != "x-hook-signature" {
-		return true
-	}
-	return false
-}
-
-func sanitizeHeaderValue(v string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == 0 {
-			return -1
-		}
-		return r
-	}, v)
+	return dst.Deliver(ctx, meta, body)
 }

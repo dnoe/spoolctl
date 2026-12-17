@@ -20,6 +20,7 @@ import (
 	"github.com/dnoe/spoolctl/internal/mcp"
 	"github.com/dnoe/spoolctl/internal/puller"
 	"github.com/dnoe/spoolctl/internal/sig"
+	"github.com/dnoe/spoolctl/internal/sink"
 )
 
 var (
@@ -78,8 +79,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `spoolctl — encrypted webhook spool pull agent, DLQ CLI, and offline verifier
 
 Usage:
-  spoolctl pull        --queue <id> --forward <url> [flags]
-  spoolctl dlq         <list|replay|delete> --queue <id> [flags]
+  spoolctl pull        --queue <id> (--forward <url> | --sink-dir <dir> | --sink-sql <dsn>) [flags]
+  spoolctl dlq         <list|stats|replay|delete> --queue <id> [flags]
   spoolctl send        --url <url> --data <json> [flags]
   spoolctl dedupe-test --expr '$.po_number+$.vendor_id' [--input file.json]
   spoolctl verify      --preset <spoolhook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> --secret <s> --sig <hdr>
@@ -107,14 +108,23 @@ func runPull(args []string, out, errOut io.Writer) int {
 	queueID := fs.String("queue", "", "Queue ID")
 	forwardURL := fs.String("forward", "", "Local/target HTTP URL to forward webhooks to")
 	forwardSecret := fs.String("forward-secret", "", "Optional HMAC secret for re-signing forwarded requests")
-	conc := fs.Int("concurrency", 4, "Concurrent forward workers")
+	sinkDir := fs.String("sink-dir", "", "Write each pulled event atomically to a local hot-folder directory")
+	sinkTmpl := fs.String("sink-filename-template", "{timestamp_ms}_{event_id}{ext}", "Filename template for --sink-dir")
+	sinkExt := fs.String("sink-ext", ".json", "File extension for --sink-dir")
+	sinkNoFsync := fs.Bool("sink-no-fsync", false, "Disable fsync before atomic rename in --sink-dir")
+	sinkSkipExisting := fs.Bool("sink-skip-if-exists", false, "Skip writing if target filename already exists in --sink-dir")
+	sinkSQL := fs.String("sink-sql", "", "Pure-Go SQL DSN (postgres://, mysql://, sqlserver://, sqlite://)")
+	sinkSQLDriver := fs.String("sink-sql-driver", "", "Optional SQL driver override (pgx, mysql, sqlserver, sqlite)")
+	sinkSQLTable := fs.String("sink-sql-table", "spoolhook_events", "Target SQL table name for --sink-sql")
+	sinkSQLAutoCreate := fs.Bool("sink-sql-auto-create", false, "Create target SQL table if missing")
+	conc := fs.Int("concurrency", 4, "Concurrent delivery workers")
 	waitSec := fs.Int("wait-sec", 20, "Long-poll wait seconds (0-25)")
 	visTimeout := fs.Int("visibility-timeout", 60, "Lease visibility timeout seconds")
 	retryDelay := fs.Int64("retry-delay", 15, "Nack delay seconds on target failure")
 	once := fs.Bool("once", false, "Pull until queue is drained and exit")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	var hdrs headerFlags
-	fs.Var(&hdrs, "header", "Extra header Key:Value forwarded to target (repeatable)")
+	fs.Var(&hdrs, "header", "Extra header Key:Value forwarded to HTTP target (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -126,8 +136,18 @@ func runPull(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "pull: --wait-sec must be between 0 and 25")
 		return 2
 	}
-	if strings.TrimSpace(*queueID) == "" || strings.TrimSpace(*forwardURL) == "" || strings.TrimSpace(*apiKey) == "" {
-		fmt.Fprintln(errOut, "pull requires --api-key (or SPOOLHOOK_API_KEY), --queue, and --forward")
+	destCount := 0
+	if strings.TrimSpace(*forwardURL) != "" {
+		destCount++
+	}
+	if strings.TrimSpace(*sinkDir) != "" {
+		destCount++
+	}
+	if strings.TrimSpace(*sinkSQL) != "" {
+		destCount++
+	}
+	if strings.TrimSpace(*queueID) == "" || strings.TrimSpace(*apiKey) == "" || destCount != 1 {
+		fmt.Fprintln(errOut, "pull requires --api-key (or SPOOLHOOK_API_KEY), --queue, and exactly one of --forward, --sink-dir, or --sink-sql")
 		return 2
 	}
 	extra := make(map[string]string)
@@ -141,6 +161,37 @@ func runPull(args []string, out, errOut io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	var customSink sink.Sink
+	if strings.TrimSpace(*sinkDir) != "" {
+		ds, err := sink.NewDirSink(sink.DirConfig{
+			Dir:              *sinkDir,
+			FilenameTemplate: *sinkTmpl,
+			Extension:        *sinkExt,
+			DisableFsync:     *sinkNoFsync,
+			SkipIfExists:     *sinkSkipExisting,
+		})
+		if err != nil {
+			fmt.Fprintf(errOut, "pull --sink-dir error: %v\n", err)
+			return 2
+		}
+		customSink = ds
+		defer ds.Close()
+	} else if strings.TrimSpace(*sinkSQL) != "" {
+		ss, err := sink.NewSQLSink(ctx, sink.SQLConfig{
+			DSN:        *sinkSQL,
+			Driver:     *sinkSQLDriver,
+			Table:      *sinkSQLTable,
+			AutoCreate: *sinkSQLAutoCreate,
+		})
+		if err != nil {
+			fmt.Fprintf(errOut, "pull --sink-sql error: %v\n", err)
+			return 2
+		}
+		customSink = ss
+		defer ss.Close()
+	}
+
 	cli := client.New(*apiURL, *apiKey)
 	cli.AllowInsecureHTTP = *allowInsecure
 	st, err := puller.Run(ctx, puller.Config{
@@ -149,6 +200,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 		ForwardURL:        *forwardURL,
 		ForwardSecret:     *forwardSecret,
 		ExtraHeaders:      extra,
+		Sink:              customSink,
 		Concurrency:       *conc,
 		WaitSec:           *waitSec,
 		VisibilityTimeout: *visTimeout,
@@ -167,7 +219,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 
 func runDLQ(args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "dlq subcommand required: list | replay | delete")
+		fmt.Fprintln(errOut, "dlq subcommand required: list | stats | replay | delete")
 		return 2
 	}
 	sub := args[0]
@@ -176,9 +228,16 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 	apiURL := fs.String("api-url", envOr("SPOOLHOOK_URL", "https://api.spoolhook.dev"), "SpoolHook API URL")
 	apiKey := fs.String("api-key", envOr("SPOOLHOOK_API_KEY", ""), "SpoolHook API key")
 	queueID := fs.String("queue", "", "Queue ID")
-	limit := fs.Int("limit", 50, "Max items to list")
+	limit := fs.Int("limit", 0, "Max items to list (default 50) or replay")
 	eventID := fs.String("event", "", "Event ID (for delete or replay; comma-separated for replay)")
 	replayAll := fs.Bool("all", false, "Replay all events in the DLQ (for replay)")
+	statusCode := fs.Int("status-code", 0, "Filter DLQ items by exact HTTP status code")
+	statusMin := fs.Int("status-min", 0, "Filter DLQ items with last_status >= value")
+	statusMax := fs.Int("status-max", 0, "Filter DLQ items with last_status <= value")
+	errorContains := fs.String("error-contains", "", "Filter DLQ items whose last_error contains substring")
+	since := fs.Int64("since", 0, "Filter DLQ items created at or after UNIX timestamp")
+	until := fs.Int64("until", 0, "Filter DLQ items created at or before UNIX timestamp")
+	dryRun := fs.Bool("dry-run", false, "Preview matched DLQ items without re-enqueuing (for replay)")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -191,18 +250,42 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "dlq requires --api-key (or SPOOLHOOK_API_KEY) and --queue")
 		return 2
 	}
+	sMin, sMax := *statusMin, *statusMax
+	if *statusCode > 0 {
+		sMin, sMax = *statusCode, *statusCode
+	}
+	dlqFilter := client.DLQFilter{
+		StatusMin:     sMin,
+		StatusMax:     sMax,
+		ErrorContains: *errorContains,
+		Since:         *since,
+		Until:         *until,
+		Limit:         *limit,
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cli := client.New(*apiURL, *apiKey)
 	cli.AllowInsecureHTTP = *allowInsecure
 	switch sub {
 	case "list":
-		items, err := cli.ListDLQ(ctx, *queueID, *limit)
+		listFilter := dlqFilter
+		if listFilter.Limit <= 0 {
+			listFilter.Limit = 50
+		}
+		items, err := cli.ListDLQFiltered(ctx, *queueID, listFilter)
 		if err != nil {
 			fmt.Fprintf(errOut, "dlq list failed: %v\n", err)
 			return 1
 		}
 		_ = json.NewEncoder(out).Encode(map[string]any{"items": items})
+		return 0
+	case "stats":
+		st, err := cli.DLQStats(ctx, *queueID)
+		if err != nil {
+			fmt.Fprintf(errOut, "dlq stats failed: %v\n", err)
+			return 1
+		}
+		_ = json.NewEncoder(out).Encode(st)
 		return 0
 	case "replay":
 		var ids []string
@@ -211,20 +294,21 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 				ids = append(ids, p)
 			}
 		}
+		hasFilter := dlqFilter.StatusMin > 0 || dlqFilter.StatusMax > 0 || strings.TrimSpace(dlqFilter.ErrorContains) != "" || dlqFilter.Since > 0 || dlqFilter.Until > 0
 		if *replayAll && len(ids) > 0 {
 			fmt.Fprintln(errOut, "dlq replay: cannot combine --all with --event")
 			return 2
 		}
-		if !*replayAll && len(ids) == 0 {
-			fmt.Fprintln(errOut, "dlq replay requires --event <id[,id...]> or --all")
+		if !*replayAll && len(ids) == 0 && !hasFilter {
+			fmt.Fprintln(errOut, "dlq replay requires --event <id[,id...]>, filter flags, or --all")
 			return 2
 		}
-		n, err := cli.ReplayDLQ(ctx, *queueID, ids)
+		resp, err := cli.ReplayDLQFiltered(ctx, *queueID, ids, dlqFilter, *dryRun)
 		if err != nil {
 			fmt.Fprintf(errOut, "dlq replay failed: %v\n", err)
 			return 1
 		}
-		_ = json.NewEncoder(out).Encode(map[string]any{"replayed": n})
+		_ = json.NewEncoder(out).Encode(resp)
 		return 0
 	case "delete":
 		if strings.TrimSpace(*eventID) == "" {

@@ -64,12 +64,32 @@ type DLQItem struct {
 	CreatedAt    int64  `json:"created_at"`
 }
 
+type DLQFilter struct {
+	StatusMin     int    `json:"status_min,omitempty"`
+	StatusMax     int    `json:"status_max,omitempty"`
+	ErrorContains string `json:"error_contains,omitempty"`
+	Since         int64  `json:"since,omitempty"`
+	Until         int64  `json:"until,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+}
+
 type DLQListResponse struct {
 	Items []DLQItem `json:"items"`
 }
 
+type DLQStatsResponse struct {
+	QueueID  string         `json:"queue_id"`
+	Total    int            `json:"total"`
+	ByStatus map[string]int `json:"by_status"`
+	ByError  map[string]int `json:"by_error"`
+	Age      map[string]int `json:"age"`
+}
+
 type ReplayResponse struct {
-	Replayed int `json:"replayed"`
+	Replayed int      `json:"replayed"`
+	Matched  int      `json:"matched,omitempty"`
+	DryRun   bool     `json:"dry_run,omitempty"`
+	EventIDs []string `json:"event_ids,omitempty"`
 }
 
 func New(baseURL, apiKey string) *Client {
@@ -106,10 +126,33 @@ func (c *Client) Nack(ctx context.Context, queueID, leaseToken string, delaySec 
 }
 
 func (c *Client) ListDLQ(ctx context.Context, queueID string, limit int) ([]DLQItem, error) {
+	return c.ListDLQFiltered(ctx, queueID, DLQFilter{Limit: limit})
+}
+
+func (c *Client) ListDLQFiltered(ctx context.Context, queueID string, f DLQFilter) ([]DLQItem, error) {
 	var out DLQListResponse
+	q := url.Values{}
+	if f.Limit > 0 {
+		q.Set("limit", strconv.Itoa(f.Limit))
+	}
+	if f.StatusMin > 0 {
+		q.Set("status_min", strconv.Itoa(f.StatusMin))
+	}
+	if f.StatusMax > 0 {
+		q.Set("status_max", strconv.Itoa(f.StatusMax))
+	}
+	if strings.TrimSpace(f.ErrorContains) != "" {
+		q.Set("error_contains", strings.TrimSpace(f.ErrorContains))
+	}
+	if f.Since > 0 {
+		q.Set("since", strconv.FormatInt(f.Since, 10))
+	}
+	if f.Until > 0 {
+		q.Set("until", strconv.FormatInt(f.Until, 10))
+	}
 	path := "/v1/queues/" + url.PathEscape(queueID) + "/dlq"
-	if limit > 0 {
-		path += "?limit=" + strconv.Itoa(limit)
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
 	}
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
@@ -117,14 +160,61 @@ func (c *Client) ListDLQ(ctx context.Context, queueID string, limit int) ([]DLQI
 	return out.Items, nil
 }
 
+func (c *Client) DLQStats(ctx context.Context, queueID string) (*DLQStatsResponse, error) {
+	var out DLQStatsResponse
+	path := "/v1/queues/" + url.PathEscape(queueID) + "/dlq/stats"
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *Client) ReplayDLQ(ctx context.Context, queueID string, eventIDs []string) (int, error) {
-	var out ReplayResponse
-	path := "/v1/queues/" + url.PathEscape(queueID) + "/dlq/replay"
-	body := map[string]any{"event_ids": eventIDs}
-	if err := c.doJSON(ctx, http.MethodPost, path, body, &out); err != nil {
+	resp, err := c.ReplayDLQFiltered(ctx, queueID, eventIDs, DLQFilter{}, false)
+	if err != nil {
 		return 0, err
 	}
-	return out.Replayed, nil
+	return resp.Replayed, nil
+}
+
+func (c *Client) ReplayDLQFiltered(ctx context.Context, queueID string, eventIDs []string, f DLQFilter, dryRun bool) (*ReplayResponse, error) {
+	var out ReplayResponse
+	path := "/v1/queues/" + url.PathEscape(queueID) + "/dlq/replay"
+	hasFilter := f.StatusMin > 0 || f.StatusMax > 0 || strings.TrimSpace(f.ErrorContains) != "" || f.Since > 0 || f.Until > 0 || f.Limit > 0 || dryRun
+	var body map[string]any
+	if !hasFilter {
+		body = map[string]any{"event_ids": eventIDs}
+	} else {
+		body = map[string]any{}
+		if len(eventIDs) > 0 {
+			body["event_ids"] = eventIDs
+		}
+		if f.StatusMin > 0 {
+			body["status_min"] = f.StatusMin
+		}
+		if f.StatusMax > 0 {
+			body["status_max"] = f.StatusMax
+		}
+		if strings.TrimSpace(f.ErrorContains) != "" {
+			body["error_contains"] = strings.TrimSpace(f.ErrorContains)
+		}
+		if f.Since > 0 {
+			body["since"] = f.Since
+		}
+		if f.Until > 0 {
+			body["until"] = f.Until
+		}
+		if f.Limit > 0 {
+			body["limit"] = f.Limit
+		}
+		if dryRun {
+			body["dry_run"] = true
+		}
+	}
+	if err := c.doJSON(ctx, http.MethodPost, path, body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func (c *Client) DeleteDLQ(ctx context.Context, queueID, eventID string) error {
