@@ -48,10 +48,31 @@ type AckRequest struct {
 	LeaseToken string `json:"lease_token"`
 }
 
+// APIError represents a non-2xx HTTP response from the SpoolHook API.
+type APIError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+// IsPermanent reports whether retrying this HTTP status without changing config/credentials is futile.
+func (e *APIError) IsPermanent() bool {
+	switch e.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict:
+		return true
+	default:
+		return false
+	}
+}
+
 type NackRequest struct {
 	LeaseToken string `json:"lease_token"`
 	DelaySec   int64  `json:"delay_sec,omitempty"`
 	Reason     string `json:"reason,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
 }
 
 type DLQItem struct {
@@ -117,11 +138,19 @@ func (c *Client) Ack(ctx context.Context, queueID, leaseToken string) error {
 }
 
 func (c *Client) Nack(ctx context.Context, queueID, leaseToken string, delaySec int64, reason string) error {
+	return c.NackWithStatus(ctx, queueID, leaseToken, delaySec, reason, 0)
+}
+
+func (c *Client) NackWithStatus(ctx context.Context, queueID, leaseToken string, delaySec int64, reason string, httpStatus int) error {
+	if httpStatus < 0 || httpStatus > 599 {
+		httpStatus = 0
+	}
 	path := "/v1/queues/" + url.PathEscape(queueID) + "/nack"
 	return c.doJSON(ctx, http.MethodPost, path, NackRequest{
 		LeaseToken: leaseToken,
 		DelaySec:   delaySec,
 		Reason:     reason,
+		HTTPStatus: httpStatus,
 	}, nil)
 }
 
@@ -178,38 +207,39 @@ func (c *Client) ReplayDLQ(ctx context.Context, queueID string, eventIDs []strin
 }
 
 func (c *Client) ReplayDLQFiltered(ctx context.Context, queueID string, eventIDs []string, f DLQFilter, dryRun bool) (*ReplayResponse, error) {
+	return c.ReplayDLQFilteredAll(ctx, queueID, eventIDs, f, false, dryRun)
+}
+
+func (c *Client) ReplayDLQFilteredAll(ctx context.Context, queueID string, eventIDs []string, f DLQFilter, all bool, dryRun bool) (*ReplayResponse, error) {
 	var out ReplayResponse
 	path := "/v1/queues/" + url.PathEscape(queueID) + "/dlq/replay"
-	hasFilter := f.StatusMin > 0 || f.StatusMax > 0 || strings.TrimSpace(f.ErrorContains) != "" || f.Since > 0 || f.Until > 0 || f.Limit > 0 || dryRun
-	var body map[string]any
-	if !hasFilter {
-		body = map[string]any{"event_ids": eventIDs}
-	} else {
-		body = map[string]any{}
-		if len(eventIDs) > 0 {
-			body["event_ids"] = eventIDs
-		}
-		if f.StatusMin > 0 {
-			body["status_min"] = f.StatusMin
-		}
-		if f.StatusMax > 0 {
-			body["status_max"] = f.StatusMax
-		}
-		if strings.TrimSpace(f.ErrorContains) != "" {
-			body["error_contains"] = strings.TrimSpace(f.ErrorContains)
-		}
-		if f.Since > 0 {
-			body["since"] = f.Since
-		}
-		if f.Until > 0 {
-			body["until"] = f.Until
-		}
-		if f.Limit > 0 {
-			body["limit"] = f.Limit
-		}
-		if dryRun {
-			body["dry_run"] = true
-		}
+	body := map[string]any{}
+	if len(eventIDs) > 0 {
+		body["event_ids"] = eventIDs
+	}
+	if all {
+		body["all"] = true
+	}
+	if f.StatusMin > 0 {
+		body["status_min"] = f.StatusMin
+	}
+	if f.StatusMax > 0 {
+		body["status_max"] = f.StatusMax
+	}
+	if strings.TrimSpace(f.ErrorContains) != "" {
+		body["error_contains"] = strings.TrimSpace(f.ErrorContains)
+	}
+	if f.Since > 0 {
+		body["since"] = f.Since
+	}
+	if f.Until > 0 {
+		body["until"] = f.Until
+	}
+	if f.Limit > 0 {
+		body["limit"] = f.Limit
+	}
+	if dryRun {
+		body["dry_run"] = true
 	}
 	if err := c.doJSON(ctx, http.MethodPost, path, body, &out); err != nil {
 		return nil, err
@@ -266,7 +296,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in any, out an
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("User-Agent", "spoolctl/0.1")
+	req.Header.Set("User-Agent", "spoolctl/0.2")
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -274,7 +304,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in any, out an
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

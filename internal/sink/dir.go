@@ -11,12 +11,16 @@ import (
 	"time"
 )
 
-// DirConfig configures atomic hot-folder file delivery via temp-file + fsync + os.Rename.
+const (
+	maxRenderedFilenameBytes = 240
+	stagingDirName           = ".spool-tmp"
+)
+
+// DirConfig configures atomic hot-folder file delivery via temp-file + fsync + atomic link/rename.
 type DirConfig struct {
 	Dir              string
 	FilenameTemplate string // default "{timestamp_ms}_{event_id}{ext}"
 	Extension        string // default ".json"
-	Fsync            bool   // default true when constructed via NewDirSink unless DisableFsync is set
 	DisableFsync     bool
 	SkipIfExists     bool
 	Now              func() time.Time
@@ -25,6 +29,7 @@ type DirConfig struct {
 // DirSink writes each event payload atomically into a local directory without partial reads.
 type DirSink struct {
 	absDir       string
+	tmpDir       string
 	tmpl         string
 	ext          string
 	fsync        bool
@@ -32,7 +37,7 @@ type DirSink struct {
 	now          func() time.Time
 }
 
-// NewDirSink validates configuration, ensures Dir exists, and constructs a DirSink.
+// NewDirSink validates configuration, ensures Dir and staging dir exist, sweeps stale temp files, and constructs a DirSink.
 func NewDirSink(cfg DirConfig) (*DirSink, error) {
 	rawDir := strings.TrimSpace(cfg.Dir)
 	if rawDir == "" {
@@ -45,10 +50,21 @@ func NewDirSink(cfg DirConfig) (*DirSink, error) {
 	if err := os.MkdirAll(absDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create sink directory %q: %w", absDir, err)
 	}
-	ext := strings.TrimSpace(cfg.Extension)
-	if ext == "" {
-		ext = ".json"
+	tmpDir := filepath.Join(absDir, stagingDirName)
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create staging directory %q: %w", tmpDir, err)
 	}
+	sweepStaleTempFiles(tmpDir)
+	sweepStaleTempFiles(absDir)
+
+	rawExt := strings.TrimSpace(cfg.Extension)
+	if rawExt == "" {
+		rawExt = ".json"
+	}
+	if strings.Contains(rawExt, "..") || strings.ContainsAny(rawExt, "/\\:\x00") {
+		return nil, fmt.Errorf("invalid file extension %q", cfg.Extension)
+	}
+	ext := rawExt
 	if !strings.HasPrefix(ext, ".") {
 		ext = "." + ext
 	}
@@ -60,22 +76,39 @@ func NewDirSink(cfg DirConfig) (*DirSink, error) {
 	if tmpl == "" {
 		tmpl = "{timestamp_ms}_{event_id}{ext}"
 	}
-	fsync := cfg.Fsync || !cfg.DisableFsync
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &DirSink{
 		absDir:       absDir,
+		tmpDir:       tmpDir,
 		tmpl:         tmpl,
 		ext:          ext,
-		fsync:        fsync,
+		fsync:        !cfg.DisableFsync,
 		skipIfExists: cfg.SkipIfExists,
 		now:          nowFn,
 	}, nil
 }
 
-// Deliver writes body to a hidden temp file in absDir, optionally fsyncs, and atomically renames it into place.
+func sweepStaleTempFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		nm := ent.Name()
+		if strings.HasPrefix(nm, ".spool-") && strings.HasSuffix(nm, ".tmp") {
+			_ = os.Remove(filepath.Join(dir, nm))
+		}
+	}
+}
+
+// Deliver writes body to a temp file in the staging directory, chmods and optionally fsyncs,
+// atomically places it into absDir (no-overwrite os.Link when SkipIfExists is true), and fsyncs absDir.
 func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -85,13 +118,8 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 	if filepath.Dir(target) != d.absDir || filename == "" || filename == "." || filename == ".." {
 		return fmt.Errorf("unsafe rendered filename %q", filename)
 	}
-	if d.skipIfExists {
-		if _, err := os.Stat(target); err == nil {
-			return nil
-		}
-	}
 
-	tmp, err := os.CreateTemp(d.absDir, ".spool-*.tmp")
+	tmp, err := os.CreateTemp(d.tmpDir, ".spool-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
@@ -112,6 +140,7 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 			return fmt.Errorf("write temp file: %w", wErr)
 		}
 	}
+	_ = tmp.Chmod(0o640)
 	if d.fsync {
 		if sErr := tmp.Sync(); sErr != nil {
 			_ = tmp.Close()
@@ -121,12 +150,51 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 	if cErr := tmp.Close(); cErr != nil {
 		return fmt.Errorf("close temp file: %w", cErr)
 	}
-	_ = os.Chmod(tmpName, 0o640)
+
+	if d.skipIfExists {
+		err := os.Link(tmpName, target)
+		if err == nil {
+			_ = os.Remove(tmpName)
+			cleanup = false
+			if d.fsync {
+				_ = syncDir(d.absDir)
+			}
+			return nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		// Fallback for filesystems that do not support hardlinks.
+		if _, statErr := os.Lstat(target); statErr == nil {
+			return nil
+		}
+		if rErr := os.Rename(tmpName, target); rErr != nil {
+			return fmt.Errorf("place temp file to %q: %w", target, rErr)
+		}
+		cleanup = false
+		if d.fsync {
+			_ = syncDir(d.absDir)
+		}
+		return nil
+	}
+
 	if rErr := os.Rename(tmpName, target); rErr != nil {
 		return fmt.Errorf("rename temp file to %q: %w", target, rErr)
 	}
 	cleanup = false
+	if d.fsync {
+		_ = syncDir(d.absDir)
+	}
 	return nil
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // Close implements Sink.
@@ -170,13 +238,61 @@ func (d *DirSink) renderFilename(meta EventMeta) string {
 		"{ext}", d.ext,
 	)
 	name := repl.Replace(d.tmpl)
-	name = strings.ReplaceAll(name, "/", "_")
-	name = strings.ReplaceAll(name, "\\", "_")
-	name = strings.TrimLeft(name, ".")
+	name = sanitizeTemplateResult(name)
 	if name == "" {
 		name = eventID + d.ext
 	}
+	if len(name) > maxRenderedFilenameBytes {
+		suffix := "_" + eventID + d.ext
+		if len(suffix) >= maxRenderedFilenameBytes {
+			// Truncate safely while preserving extension.
+			keep := maxRenderedFilenameBytes - len(d.ext)
+			if keep < 1 {
+				keep = 1
+			}
+			name = eventID[:min(len(eventID), keep)] + d.ext
+		} else {
+			prefixLimit := maxRenderedFilenameBytes - len(suffix)
+			prefix := strings.TrimRight(name[:prefixLimit], "._-")
+			name = prefix + suffix
+		}
+	}
+	if isWindowsReservedName(name) {
+		name = "_" + name
+	}
 	return name
+}
+
+func sanitizeTemplateResult(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' {
+			b.WriteByte('_')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	out := strings.ReplaceAll(b.String(), "..", "_")
+	out = strings.TrimLeft(out, ".")
+	out = strings.TrimRight(out, ". ")
+	return out
+}
+
+func isWindowsReservedName(name string) bool {
+	base := name
+	if idx := strings.IndexByte(base, '.'); idx >= 0 {
+		base = base[:idx]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 func sanitizePathToken(s string) string {

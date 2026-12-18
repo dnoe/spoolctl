@@ -15,7 +15,6 @@ func TestDirSinkAtomicDeliveryAndTraversalGuard(t *testing.T) {
 		Dir:              dir,
 		FilenameTemplate: "{queue_id}_{event_id}{ext}",
 		Extension:        "json",
-		Fsync:            true,
 		SkipIfExists:     true,
 		Now:              func() time.Time { return time.Unix(1700000000, 0).UTC() },
 	})
@@ -38,10 +37,16 @@ func TestDirSinkAtomicDeliveryAndTraversalGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 file in sink dir, got %d", len(entries))
+	var files []os.DirEntry
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			files = append(files, ent)
+		}
 	}
-	name := entries[0].Name()
+	if len(files) != 1 {
+		t.Fatalf("expected 1 file in sink dir, got %d", len(files))
+	}
+	name := files[0].Name()
 	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.HasPrefix(name, ".spool-") {
 		t.Fatalf("unexpected filename %q", name)
 	}

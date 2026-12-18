@@ -240,7 +240,7 @@ func TestPullOnceDrainsMultipleBatchesHonorsWaitSecZeroAndSkipsExpiredLeases(t *
 	if !zeroWaitSeen.Load() {
 		t.Fatalf("expected wait_sec=0 explicitly serialized on wire")
 	}
-	if st.Pulled != 4 || st.Acked != 3 || forwarded.Load() != 3 {
-		t.Fatalf("expected 4 pulled, 3 forwarded/acked (1 expired skipped), got %+v forwarded=%d", st, forwarded.Load())
+	if st.Pulled != 4 || st.Acked != 4 || forwarded.Load() != 4 {
+		t.Fatalf("expected 4 pulled and 4 forwarded/acked (monotonic lease avoids wall-clock skew drops), got %+v forwarded=%d", st, forwarded.Load())
 	}
 }

@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	version = "0.1.0"
+	version = "0.2.0"
 	commit  = "dev"
 )
 
@@ -112,15 +112,16 @@ func runPull(args []string, out, errOut io.Writer) int {
 	sinkTmpl := fs.String("sink-filename-template", "{timestamp_ms}_{event_id}{ext}", "Filename template for --sink-dir")
 	sinkExt := fs.String("sink-ext", ".json", "File extension for --sink-dir")
 	sinkNoFsync := fs.Bool("sink-no-fsync", false, "Disable fsync before atomic rename in --sink-dir")
-	sinkSkipExisting := fs.Bool("sink-skip-if-exists", false, "Skip writing if target filename already exists in --sink-dir")
+	sinkSkipExisting := fs.Bool("sink-skip-if-exists", true, "Skip writing if target filename already exists in --sink-dir")
 	sinkSQL := fs.String("sink-sql", "", "Pure-Go SQL DSN (postgres://, mysql://, sqlserver://, sqlite://)")
 	sinkSQLDriver := fs.String("sink-sql-driver", "", "Optional SQL driver override (pgx, mysql, sqlserver, sqlite)")
 	sinkSQLTable := fs.String("sink-sql-table", "spoolhook_events", "Target SQL table name for --sink-sql")
 	sinkSQLAutoCreate := fs.Bool("sink-sql-auto-create", false, "Create target SQL table if missing")
 	conc := fs.Int("concurrency", 4, "Concurrent delivery workers")
 	waitSec := fs.Int("wait-sec", 20, "Long-poll wait seconds (0-25)")
-	visTimeout := fs.Int("visibility-timeout", 60, "Lease visibility timeout seconds")
-	retryDelay := fs.Int64("retry-delay", 15, "Nack delay seconds on target failure")
+	visTimeout := fs.Int("visibility-timeout", 60, "Lease visibility timeout seconds (5-900)")
+	fwdTimeout := fs.Duration("timeout", 15*time.Second, "Per-delivery forward timeout (clamped below --visibility-timeout)")
+	retryDelay := fs.Int64("retry-delay", 15, "Nack delay seconds on target failure (0-86400)")
 	once := fs.Bool("once", false, "Pull until queue is drained and exit")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
 	var hdrs headerFlags
@@ -134,6 +135,22 @@ func runPull(args []string, out, errOut io.Writer) int {
 	}
 	if *waitSec < 0 || *waitSec > 25 {
 		fmt.Fprintln(errOut, "pull: --wait-sec must be between 0 and 25")
+		return 2
+	}
+	if *conc < 1 {
+		fmt.Fprintln(errOut, "pull: --concurrency must be >= 1")
+		return 2
+	}
+	if *visTimeout < 5 || *visTimeout > 900 {
+		fmt.Fprintln(errOut, "pull: --visibility-timeout must be between 5 and 900")
+		return 2
+	}
+	if *retryDelay < 0 || *retryDelay > 86400 {
+		fmt.Fprintln(errOut, "pull: --retry-delay must be between 0 and 86400")
+		return 2
+	}
+	if *fwdTimeout <= 0 {
+		fmt.Fprintln(errOut, "pull: --timeout must be > 0")
 		return 2
 	}
 	destCount := 0
@@ -153,7 +170,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 	extra := make(map[string]string)
 	for _, h := range hdrs {
 		kv := strings.SplitN(h, ":", 2)
-		if len(kv) != 2 {
+		if len(kv) != 2 || strings.TrimSpace(kv[0]) == "" {
 			fmt.Fprintf(errOut, "invalid --header %q (expected Key:Value)\n", h)
 			return 2
 		}
@@ -194,6 +211,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 
 	cli := client.New(*apiURL, *apiKey)
 	cli.AllowInsecureHTTP = *allowInsecure
+	rdVal := *retryDelay
 	st, err := puller.Run(ctx, puller.Config{
 		Client:            cli,
 		QueueID:           *queueID,
@@ -204,7 +222,9 @@ func runPull(args []string, out, errOut io.Writer) int {
 		Concurrency:       *conc,
 		WaitSec:           *waitSec,
 		VisibilityTimeout: *visTimeout,
-		RetryDelaySec:     *retryDelay,
+		RetryDelaySec:     rdVal,
+		RetryDelay:        &rdVal,
+		ForwardTimeout:    *fwdTimeout,
 		Once:              *once,
 		Log:               slog.New(slog.NewTextHandler(errOut, nil)),
 	})
@@ -303,7 +323,7 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "dlq replay requires --event <id[,id...]>, filter flags, or --all")
 			return 2
 		}
-		resp, err := cli.ReplayDLQFiltered(ctx, *queueID, ids, dlqFilter, *dryRun)
+		resp, err := cli.ReplayDLQFilteredAll(ctx, *queueID, ids, dlqFilter, *replayAll, *dryRun)
 		if err != nil {
 			fmt.Fprintf(errOut, "dlq replay failed: %v\n", err)
 			return 1

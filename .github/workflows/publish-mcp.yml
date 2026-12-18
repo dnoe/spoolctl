@@ -50,6 +50,9 @@ jobs:
           tags: |
             ghcr.io/dnoe/spoolctl:${{ steps.meta.outputs.version }}
             ghcr.io/dnoe/spoolctl:latest
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/dnoe/spoolctl
             io.modelcontextprotocol.server.name=io.github.dnoe/spoolctl

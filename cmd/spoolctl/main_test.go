@@ -71,12 +71,12 @@ func TestDLQReplayRejectsPositionalArgsAndRequiresEventOrAll(t *testing.T) {
 		t.Fatalf("expected --event replay call, code=%d body=%s err=%s", code, lastBody, errOut.String())
 	}
 
-	// 5. --all sends null/empty event_ids.
+	// 5. --all sends explicit all:true (matching SpoolHook NIT-1033).
 	out.Reset()
 	errOut.Reset()
 	code = run([]string{"dlq", "replay", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--all"}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || replayCalls.Load() != 2 || !strings.Contains(lastBody, `"event_ids":null`) {
-		t.Fatalf("expected --all replay call, code=%d body=%s err=%s", code, lastBody, errOut.String())
+	if code != 0 || replayCalls.Load() != 2 || !strings.Contains(lastBody, `"all":true`) {
+		t.Fatalf("expected --all replay call with all:true, code=%d body=%s err=%s", code, lastBody, errOut.String())
 	}
 }
 
@@ -95,9 +95,9 @@ func TestPullCLIAcceptsWaitSecZeroAndRejectsPositionalArgs(t *testing.T) {
 	defer srv.Close()
 
 	var out, errOut bytes.Buffer
-	code := run([]string{"pull", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--forward", "http://127.0.0.1:9999", "--once", "--wait-sec", "0"}, strings.NewReader(""), &out, &errOut)
+	code := run([]string{"pull", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--forward", "http://127.0.0.1:9999", "--once", "--wait-sec", "0", "--timeout", "15s", "--retry-delay", "0"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 || !sawWaitSec || waitVal != 0 {
-		t.Fatalf("expected pull --wait-sec 0 to succeed and emit wait_sec:0, code=%d saw=%v val=%v err=%s", code, sawWaitSec, waitVal, errOut.String())
+		t.Fatalf("expected pull --wait-sec 0 --timeout 15s --retry-delay 0 to succeed and emit wait_sec:0, code=%d saw=%v val=%v err=%s", code, sawWaitSec, waitVal, errOut.String())
 	}
 
 	out.Reset()
