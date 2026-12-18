@@ -107,3 +107,82 @@ func TestPullCLIAcceptsWaitSecZeroAndRejectsPositionalArgs(t *testing.T) {
 		t.Fatalf("expected exit 2 on trailing positional arg in pull, got %d", code)
 	}
 }
+
+func TestDLQSubcommandFlagValidationAndJSONSerialization(t *testing.T) {
+	var deleteCalls atomic.Int32
+	var lastDeletePath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/dlq/"):
+			deleteCalls.Add(1)
+			lastDeletePath = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dlq"):
+			_, _ = w.Write([]byte(`{"items":null}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/dlq/replay"):
+			_, _ = w.Write([]byte(`{"replayed":0,"matched":0,"dry_run":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errOut bytes.Buffer
+	// 1. dlq delete --dry-run must be rejected with exit code 2 without deleting.
+	code := run([]string{"dlq", "delete", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--event", "evt_1", "--dry-run"}, strings.NewReader(""), &out, &errOut)
+	if code != 2 || deleteCalls.Load() != 0 {
+		t.Fatalf("expected exit 2 and 0 delete calls for dlq delete --dry-run, got code=%d calls=%d err=%s", code, deleteCalls.Load(), errOut.String())
+	}
+
+	// 2. dlq stats --status-code must be rejected with exit code 2.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"dlq", "stats", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "503"}, strings.NewReader(""), &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for dlq stats --status-code, got code=%d err=%s", code, errOut.String())
+	}
+
+	// 3. dlq delete rejects comma-separated IDs.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"dlq", "delete", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--event", "evt_1,evt_2"}, strings.NewReader(""), &out, &errOut)
+	if code != 2 || deleteCalls.Load() != 0 {
+		t.Fatalf("expected exit 2 for comma-separated dlq delete, got code=%d calls=%d", code, deleteCalls.Load())
+	}
+
+	// 4. dlq delete trims whitespace around --event.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"dlq", "delete", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--event", "  evt_9  "}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || deleteCalls.Load() != 1 || !strings.HasSuffix(lastDeletePath, "/dlq/evt_9") {
+		t.Fatalf("expected trimmed delete evt_9, code=%d calls=%d path=%s err=%s", code, deleteCalls.Load(), lastDeletePath, errOut.String())
+	}
+	if !strings.Contains(out.String(), `"event_id":"evt_9"`) {
+		t.Fatalf("expected trimmed event_id in output, got %s", out.String())
+	}
+
+	// 5. dlq list outputs "items":[] instead of "items":null.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"dlq", "list", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), `"items":[]`) {
+		t.Fatalf("expected empty items array, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// 6. dlq replay --dry-run preserves "matched":0.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"dlq", "replay", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--all", "--dry-run"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), `"matched":0`) {
+		t.Fatalf("expected matched:0 on dry-run replay, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+}
+
+func TestVerifyRejectsNegativeMaxAge(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run([]string{"verify", "--preset", "spoolhook", "--secret", "sec", "--sig", "t=1700000000,v1=deadbeef", "--max-age", "-5m", "--data", "{}"}, strings.NewReader(""), &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for negative --max-age, got code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+}

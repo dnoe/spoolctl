@@ -31,22 +31,117 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+const maxLineBytes = 4 * 1024 * 1024
+
+// readLineBounded reads one newline-terminated line up to limit bytes.
+// Lines exceeding limit are drained completely without aborting the stream.
+func readLineBounded(br *bufio.Reader, limit int) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > limit {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == io.EOF {
+			if tooLong {
+				return nil, true, nil
+			}
+			if len(buf) > 0 {
+				return buf, false, nil
+			}
+			return nil, false, io.EOF
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return buf, tooLong, nil
+	}
+}
+
+func validateID(raw json.RawMessage) (present bool, valid bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, true
+	}
+	switch trimmed[0] {
+	case '"', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return true, true
+	default:
+		return true, false
+	}
+}
+
+func safeID(raw json.RawMessage) json.RawMessage {
+	if present, valid := validateID(raw); present && valid {
+		return bytes.TrimSpace(raw)
+	}
+	return json.RawMessage("null")
+}
+
 // Serve runs a stdio JSON-RPC MCP server exposing offline SpoolHook developer tools.
 func Serve(in io.Reader, out io.Writer, version string) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	br := bufio.NewReaderSize(in, 64*1024)
 	enc := json.NewEncoder(out)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	for {
+		rawLine, tooLong, err := readLineBounded(br, maxLineBytes)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if tooLong {
+			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "request exceeds maximum line size"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		trimmed := bytes.TrimSpace(rawLine)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if !json.Valid(trimmed) {
+			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		if trimmed[0] != '{' {
+			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request"}}); err != nil {
+				return err
+			}
 			continue
 		}
 		var req rpcReq
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request"}}); err != nil {
+				return err
+			}
 			continue
 		}
-		if len(req.ID) == 0 {
+		idPresent, idValid := validateID(req.ID)
+		if !idValid {
+			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: safeID(req.ID), Error: &rpcError{Code: -32600, Message: "invalid request"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		if !idPresent {
 			continue
 		}
 		resp := handle(req, version)
@@ -54,7 +149,6 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 			return err
 		}
 	}
-	return sc.Err()
 }
 
 func handle(req rpcReq, version string) rpcResp {
@@ -169,14 +263,14 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		return reply(map[string]any{"matched": true, "key": key, "hash": jsonpath.HashKey(key)}, false)
 	case "verify_signature":
 		maxAge := 300 * time.Second
-		if rawAge, exists := args["max_age_sec"]; exists {
+		if rawAge, exists := args["max_age_sec"]; exists && rawAge != nil {
 			n, ok := rawAge.(json.Number)
 			if !ok {
 				return reply(map[string]any{"valid": false, "error": "max_age_sec must be an integer"}, true)
 			}
 			sec, err := n.Int64()
 			if err != nil || sec < 0 || sec > 365*86400 {
-				return reply(map[string]any{"valid": false, "error": "max_age_sec must be >= 0"}, true)
+				return reply(map[string]any{"valid": false, "error": "max_age_sec must be between 0 and 31536000"}, true)
 			}
 			maxAge = time.Duration(sec) * time.Second
 		}

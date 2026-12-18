@@ -108,7 +108,7 @@ type DLQStatsResponse struct {
 
 type ReplayResponse struct {
 	Replayed int      `json:"replayed"`
-	Matched  int      `json:"matched,omitempty"`
+	Matched  int      `json:"matched"`
 	DryRun   bool     `json:"dry_run,omitempty"`
 	EventIDs []string `json:"event_ids,omitempty"`
 }
@@ -185,6 +185,9 @@ func (c *Client) ListDLQFiltered(ctx context.Context, queueID string, f DLQFilte
 	}
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
+	}
+	if out.Items == nil {
+		out.Items = []DLQItem{}
 	}
 	return out.Items, nil
 }

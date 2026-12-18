@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	version = "0.2.0"
+	version = "0.2.1"
 	commit  = "dev"
 )
 
@@ -248,17 +248,49 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 	apiURL := fs.String("api-url", envOr("SPOOLHOOK_URL", "https://api.spoolhook.dev"), "SpoolHook API URL")
 	apiKey := fs.String("api-key", envOr("SPOOLHOOK_API_KEY", ""), "SpoolHook API key")
 	queueID := fs.String("queue", "", "Queue ID")
-	limit := fs.Int("limit", 0, "Max items to list (default 50) or replay")
-	eventID := fs.String("event", "", "Event ID (for delete or replay; comma-separated for replay)")
-	replayAll := fs.Bool("all", false, "Replay all events in the DLQ (for replay)")
-	statusCode := fs.Int("status-code", 0, "Filter DLQ items by exact HTTP status code")
-	statusMin := fs.Int("status-min", 0, "Filter DLQ items with last_status >= value")
-	statusMax := fs.Int("status-max", 0, "Filter DLQ items with last_status <= value")
-	errorContains := fs.String("error-contains", "", "Filter DLQ items whose last_error contains substring")
-	since := fs.Int64("since", 0, "Filter DLQ items created at or after UNIX timestamp")
-	until := fs.Int64("until", 0, "Filter DLQ items created at or before UNIX timestamp")
-	dryRun := fs.Bool("dry-run", false, "Preview matched DLQ items without re-enqueuing (for replay)")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --api-url (unsafe)")
+
+	var (
+		limit         *int
+		eventID       *string
+		replayAll     *bool
+		statusCode    *int
+		statusMin     *int
+		statusMax     *int
+		errorContains *string
+		since         *int64
+		until         *int64
+		dryRun        *bool
+	)
+
+	addFilterFlags := func() {
+		statusCode = fs.Int("status-code", 0, "Filter DLQ items by exact HTTP status code")
+		statusMin = fs.Int("status-min", 0, "Filter DLQ items with last_status >= value")
+		statusMax = fs.Int("status-max", 0, "Filter DLQ items with last_status <= value")
+		errorContains = fs.String("error-contains", "", "Filter DLQ items whose last_error contains substring")
+		since = fs.Int64("since", 0, "Filter DLQ items created at or after UNIX timestamp")
+		until = fs.Int64("until", 0, "Filter DLQ items created at or before UNIX timestamp")
+	}
+
+	switch sub {
+	case "list":
+		limit = fs.Int("limit", 0, "Max items to list (default 50)")
+		addFilterFlags()
+	case "stats":
+		// stats takes only common connection flags
+	case "replay":
+		limit = fs.Int("limit", 0, "Max items to replay")
+		eventID = fs.String("event", "", "Event ID (comma-separated for replay)")
+		replayAll = fs.Bool("all", false, "Replay all events in the DLQ")
+		addFilterFlags()
+		dryRun = fs.Bool("dry-run", false, "Preview matched DLQ items without re-enqueuing")
+	case "delete":
+		eventID = fs.String("event", "", "Single event ID to delete")
+	default:
+		fmt.Fprintf(errOut, "unknown dlq subcommand %q\n", sub)
+		return 2
+	}
+
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -270,18 +302,23 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "dlq requires --api-key (or SPOOLHOOK_API_KEY) and --queue")
 		return 2
 	}
-	sMin, sMax := *statusMin, *statusMax
-	if *statusCode > 0 {
-		sMin, sMax = *statusCode, *statusCode
+
+	var dlqFilter client.DLQFilter
+	if statusCode != nil {
+		sMin, sMax := *statusMin, *statusMax
+		if *statusCode > 0 {
+			sMin, sMax = *statusCode, *statusCode
+		}
+		dlqFilter = client.DLQFilter{
+			StatusMin:     sMin,
+			StatusMax:     sMax,
+			ErrorContains: *errorContains,
+			Since:         *since,
+			Until:         *until,
+			Limit:         *limit,
+		}
 	}
-	dlqFilter := client.DLQFilter{
-		StatusMin:     sMin,
-		StatusMax:     sMax,
-		ErrorContains: *errorContains,
-		Since:         *since,
-		Until:         *until,
-		Limit:         *limit,
-	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cli := client.New(*apiURL, *apiKey)
@@ -296,6 +333,9 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(errOut, "dlq list failed: %v\n", err)
 			return 1
+		}
+		if items == nil {
+			items = []client.DLQItem{}
 		}
 		_ = json.NewEncoder(out).Encode(map[string]any{"items": items})
 		return 0
@@ -331,15 +371,20 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 		_ = json.NewEncoder(out).Encode(resp)
 		return 0
 	case "delete":
-		if strings.TrimSpace(*eventID) == "" {
+		id := strings.TrimSpace(*eventID)
+		if id == "" {
 			fmt.Fprintln(errOut, "dlq delete requires --event")
 			return 2
 		}
-		if err := cli.DeleteDLQ(ctx, *queueID, *eventID); err != nil {
+		if strings.Contains(id, ",") {
+			fmt.Fprintln(errOut, "dlq delete accepts a single --event ID (comma-separated IDs are not supported)")
+			return 2
+		}
+		if err := cli.DeleteDLQ(ctx, *queueID, id); err != nil {
 			fmt.Fprintf(errOut, "dlq delete failed: %v\n", err)
 			return 1
 		}
-		_ = json.NewEncoder(out).Encode(map[string]any{"deleted": true, "event_id": *eventID})
+		_ = json.NewEncoder(out).Encode(map[string]any{"deleted": true, "event_id": id})
 		return 0
 	default:
 		fmt.Fprintf(errOut, "unknown dlq subcommand %q\n", sub)
@@ -465,6 +510,10 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	if strings.TrimSpace(*secret) == "" || strings.TrimSpace(*sigHeader) == "" {
 		fmt.Fprintln(errOut, "verify requires --secret and --sig")
+		return 2
+	}
+	if *maxAge < 0 {
+		fmt.Fprintln(errOut, "verify: --max-age must be >= 0")
 		return 2
 	}
 	body, err := readInputBytes(*data, *inputFile, in)

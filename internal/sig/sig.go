@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,9 @@ func SignSpoolHook(secret string, tsUnix int64, body []byte) string {
 
 // VerifySpoolHook verifies `t=<ts>,v1=<hex>` within maxAge tolerance (if maxAge > 0).
 func VerifySpoolHook(secret, header string, body []byte, now time.Time, maxAge time.Duration) error {
+	if maxAge < 0 {
+		return fmt.Errorf("%w: maxAge must be >= 0", ErrInvalidSignature)
+	}
 	if secret == "" || strings.TrimSpace(header) == "" {
 		return ErrInvalidSignature
 	}
@@ -150,12 +154,23 @@ func VerifyRequest(preset, secret string, h http.Header, body []byte, now time.T
 	case "", PresetSpoolHook:
 		return VerifySpoolHook(secret, h.Get("X-SpoolHook-Signature"), body, now, maxAge)
 	case "hook", PresetHook:
-		sigVal := h.Get("X-Hook-Signature")
+		sigVal := strings.TrimSpace(h.Get("X-Hook-Signature"))
 		if sigVal == "" {
-			for k, vals := range h {
-				if strings.HasPrefix(strings.ToLower(k), "x-") && strings.HasSuffix(strings.ToLower(k), "hook-signature") && len(vals) > 0 {
-					sigVal = vals[0]
-					break
+			sigVal = strings.TrimSpace(h.Get("X-SpoolHook-Signature"))
+		}
+		if sigVal == "" {
+			keys := make([]string, 0, len(h))
+			for k := range h {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				lk := strings.ToLower(k)
+				if strings.HasPrefix(lk, "x-") && strings.HasSuffix(lk, "hook-signature") && len(h[k]) > 0 {
+					if v := strings.TrimSpace(h[k][0]); v != "" {
+						sigVal = v
+						break
+					}
 				}
 			}
 		}
