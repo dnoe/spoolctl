@@ -72,3 +72,42 @@ func TestVerifySpoolHookRejectsNegativeMaxAge(t *testing.T) {
 		t.Fatalf("expected VerifySpoolHook to reject negative maxAge")
 	}
 }
+
+func TestVerifySpoolHookHeaderBoundsAndDuplicates(t *testing.T) {
+	now := time.Unix(1796240000, 0)
+	body := []byte(`{"ok":true}`)
+	secret := "whsec_bounds"
+	validSig := SignSpoolHook(secret, now.Unix(), body)
+
+	// Duplicate t= must be rejected.
+	dupT := fmt.Sprintf("t=%d,%s", now.Unix()-1, validSig)
+	if err := VerifySpoolHook(secret, dupT, body, now, 5*time.Minute); err == nil {
+		t.Fatalf("expected duplicate t= header to be rejected")
+	}
+
+	// Exactly 16 v1= tokens is allowed if one matches.
+	hdr16 := fmt.Sprintf("t=%d", now.Unix())
+	for i := 0; i < 15; i++ {
+		hdr16 += ",v1=0000000000000000000000000000000000000000000000000000000000000000"
+	}
+	hdr16 += "," + validSig[len(fmt.Sprintf("t=%d,", now.Unix())):]
+	if err := VerifySpoolHook(secret, hdr16, body, now, 5*time.Minute); err != nil {
+		t.Fatalf("expected 16 v1= tokens with valid signature to pass, got %v", err)
+	}
+
+	// 17 v1= tokens must be rejected even if a valid signature is present.
+	hdr17 := fmt.Sprintf("t=%d", now.Unix())
+	for i := 0; i < 16; i++ {
+		hdr17 += ",v1=0000000000000000000000000000000000000000000000000000000000000000"
+	}
+	hdr17 += "," + validSig[len(fmt.Sprintf("t=%d,", now.Unix())):]
+	if err := VerifySpoolHook(secret, hdr17, body, now, 5*time.Minute); err == nil {
+		t.Fatalf("expected >16 v1= tokens to be rejected")
+	}
+
+	// Oversized header >4096 bytes must be rejected.
+	longHdr := validSig + ",x=" + fmt.Sprintf("%04200d", 0)
+	if err := VerifySpoolHook(secret, longHdr, body, now, 5*time.Minute); err == nil {
+		t.Fatalf("expected oversized header (>4096 bytes) to be rejected")
+	}
+}

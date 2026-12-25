@@ -49,3 +49,59 @@ func TestReplayResponseMatchedZeroAndEmptyDLQList(t *testing.T) {
 		t.Fatalf("expected non-nil empty slice for null items")
 	}
 }
+
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/queues/q_1/dlq" {
+			http.Redirect(w, r, "/other", http.StatusFound)
+			return
+		}
+		t.Fatalf("client must NOT follow redirect to %s", r.URL.Path)
+	}))
+	defer srv.Close()
+
+	cli := New(srv.URL, "sh_test")
+	_, err := cli.ListDLQ(context.Background(), "q_1", 10)
+	if err == nil {
+		t.Fatal("expected error for 302 redirect response")
+	}
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.StatusCode != http.StatusFound {
+		t.Fatalf("expected APIError(302), got %v", err)
+	}
+}
+
+func TestDLQFilterZeroStatusEmittedWhenHasStatusFlagsSet(t *testing.T) {
+	var gotQuery string
+	var gotReplayBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dlq"):
+			gotQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/dlq/replay"):
+			buf := make([]byte, 1024)
+			n, _ := r.Body.Read(buf)
+			gotReplayBody = string(buf[:n])
+			_, _ = w.Write([]byte(`{"replayed":0,"matched":0}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := New(srv.URL, "sh_test")
+	f := DLQFilter{StatusMin: 0, StatusMax: 0, HasStatusMin: true, HasStatusMax: true}
+	if _, err := cli.ListDLQFiltered(context.Background(), "q_1", f); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotQuery, "status_min=0") || !strings.Contains(gotQuery, "status_max=0") {
+		t.Fatalf("expected status_min=0 and status_max=0 in query, got %q", gotQuery)
+	}
+	if _, err := cli.ReplayDLQFilteredAll(context.Background(), "q_1", nil, f, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotReplayBody, `"status_min":0`) || !strings.Contains(gotReplayBody, `"status_max":0`) {
+		t.Fatalf("expected status_min:0 and status_max:0 in replay body, got %q", gotReplayBody)
+	}
+}

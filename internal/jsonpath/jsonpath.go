@@ -198,6 +198,9 @@ func decodeValue(dec *json.Decoder, depth int) (any, error) {
 			if !ok {
 				return nil, errors.New("expected JSON object key")
 			}
+			if _, exists := obj[k]; exists {
+				return nil, fmt.Errorf("duplicate JSON object key %q", k)
+			}
 			val, err := decodeValue(dec, depth+1)
 			if err != nil {
 				return nil, err

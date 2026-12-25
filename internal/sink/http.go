@@ -3,6 +3,8 @@ package sink
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -116,7 +118,20 @@ func (s *HTTPSink) Deliver(ctx context.Context, meta EventMeta, body []byte) err
 	}
 	req.Header.Set("X-SpoolHook-Event-Id", meta.EventID)
 	req.Header.Set("X-SpoolHook-Queue-Id", meta.QueueID)
+	deliveryID := sanitizeHeaderValue(meta.DeliveryID)
+	if deliveryID == "" {
+		deliveryID = "dlv_" + randomHex(8)
+	}
+	req.Header.Set("X-SpoolHook-Delivery-Id", deliveryID)
 	req.Header.Set("X-SpoolHook-Delivery-Attempt", strconv.Itoa(meta.AttemptCount))
+	if meta.IsReplay || meta.ReplayCount > 0 {
+		req.Header.Set("X-SpoolHook-Replay", "true")
+		replayCount := meta.ReplayCount
+		if replayCount < 1 {
+			replayCount = 1
+		}
+		req.Header.Set("X-SpoolHook-Replay-Count", strconv.Itoa(replayCount))
+	}
 	if meta.OrderingKey != "" {
 		req.Header.Set("X-SpoolHook-Ordering-Key", sanitizeHeaderValue(meta.OrderingKey))
 	}
@@ -171,4 +186,10 @@ func sanitizeHeaderValue(v string) string {
 		}
 		return r
 	}, v)
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

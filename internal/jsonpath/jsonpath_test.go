@@ -28,3 +28,12 @@ func TestExtractMissingOrInvalid(t *testing.T) {
 		t.Fatal("expected invalid expression error")
 	}
 }
+
+func TestExtractRejectsDuplicateObjectKeys(t *testing.T) {
+	if _, err := Extract("$.id", []byte(`{"id":"a","id":"b"}`)); err == nil {
+		t.Fatal("expected error for duplicate top-level JSON object key")
+	}
+	if _, err := Extract("$.meta.id", []byte(`{"meta":{"id":"a","id":"b"}}`)); err == nil {
+		t.Fatal("expected error for duplicate nested JSON object key")
+	}
+}

@@ -30,7 +30,10 @@ type PullRequest struct {
 type LeasedEvent struct {
 	EventID      string            `json:"event_id"`
 	QueueID      string            `json:"queue_id"`
+	DeliveryID   string            `json:"delivery_id,omitempty"`
 	AttemptCount int               `json:"attempt_count"`
+	IsReplay     bool              `json:"is_replay"`
+	ReplayCount  int               `json:"replay_count,omitempty"`
 	OrderingKey  string            `json:"ordering_key,omitempty"`
 	LeaseToken   string            `json:"lease_token"`
 	LeaseExpires int64             `json:"lease_expires_at"`
@@ -88,6 +91,8 @@ type DLQItem struct {
 type DLQFilter struct {
 	StatusMin     int    `json:"status_min,omitempty"`
 	StatusMax     int    `json:"status_max,omitempty"`
+	HasStatusMin  bool   `json:"-"`
+	HasStatusMax  bool   `json:"-"`
 	ErrorContains string `json:"error_contains,omitempty"`
 	Since         int64  `json:"since,omitempty"`
 	Until         int64  `json:"until,omitempty"`
@@ -119,6 +124,9 @@ func New(baseURL, apiKey string) *Client {
 		APIKey:  strings.TrimSpace(apiKey),
 		HTTPClient: &http.Client{
 			Timeout: 40 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }
@@ -164,10 +172,10 @@ func (c *Client) ListDLQFiltered(ctx context.Context, queueID string, f DLQFilte
 	if f.Limit > 0 {
 		q.Set("limit", strconv.Itoa(f.Limit))
 	}
-	if f.StatusMin > 0 {
+	if f.HasStatusMin || f.StatusMin > 0 {
 		q.Set("status_min", strconv.Itoa(f.StatusMin))
 	}
-	if f.StatusMax > 0 {
+	if f.HasStatusMax || f.StatusMax > 0 {
 		q.Set("status_max", strconv.Itoa(f.StatusMax))
 	}
 	if strings.TrimSpace(f.ErrorContains) != "" {
@@ -223,10 +231,10 @@ func (c *Client) ReplayDLQFilteredAll(ctx context.Context, queueID string, event
 	if all {
 		body["all"] = true
 	}
-	if f.StatusMin > 0 {
+	if f.HasStatusMin || f.StatusMin > 0 {
 		body["status_min"] = f.StatusMin
 	}
-	if f.StatusMax > 0 {
+	if f.HasStatusMax || f.StatusMax > 0 {
 		body["status_max"] = f.StatusMax
 	}
 	if strings.TrimSpace(f.ErrorContains) != "" {

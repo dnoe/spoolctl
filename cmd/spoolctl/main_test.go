@@ -186,3 +186,90 @@ func TestVerifyRejectsNegativeMaxAge(t *testing.T) {
 		t.Fatalf("expected exit 2 for negative --max-age, got code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 }
+
+func TestDLQStatusCodeZeroAndConflictingFlags(t *testing.T) {
+	var lastListQuery string
+	var lastReplayBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dlq"):
+			lastListQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/dlq/replay"):
+			b, _ := io.ReadAll(r.Body)
+			lastReplayBody = string(b)
+			_, _ = w.Write([]byte(`{"replayed":1,"matched":1}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// --status-code 0 on list emits status_min=0 & status_max=0.
+	var out, errOut bytes.Buffer
+	code := run([]string{"dlq", "list", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "0"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(lastListQuery, "status_min=0") || !strings.Contains(lastListQuery, "status_max=0") {
+		t.Fatalf("expected dlq list --status-code 0 to send status_min=0&status_max=0, code=%d query=%q err=%s", code, lastListQuery, errOut.String())
+	}
+
+	// --status-code 0 on replay counts as a filter and emits status_min:0 & status_max:0.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"dlq", "replay", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "0"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(lastReplayBody, `"status_min":0`) || !strings.Contains(lastReplayBody, `"status_max":0`) {
+		t.Fatalf("expected dlq replay --status-code 0 to send status_min:0 & status_max:0, code=%d body=%q err=%s", code, lastReplayBody, errOut.String())
+	}
+
+	// Conflicting and out-of-range status flags exit 2.
+	invalidCases := [][]string{
+		{"dlq", "list", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "503", "--status-min", "500"},
+		{"dlq", "replay", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "0", "--status-max", "400"},
+		{"dlq", "list", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "-1"},
+		{"dlq", "list", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-code", "600"},
+		{"dlq", "list", "--api-url", srv.URL, "--api-key", "sh_test", "--queue", "q_1", "--status-min", "500", "--status-max", "400"},
+	}
+	for _, tc := range invalidCases {
+		out.Reset()
+		errOut.Reset()
+		if code := run(tc, strings.NewReader(""), &out, &errOut); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got code=%d out=%s err=%s", tc, code, out.String(), errOut.String())
+		}
+	}
+}
+
+func TestSendCleartextTokenAndRedirectGuards(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run([]string{"send", "--url", "http://api.example.com/hook", "--token", "sh_live_secret", "--data", "{}"}, strings.NewReader(""), &out, &errOut)
+	if code != 2 || !strings.Contains(errOut.String(), "non-HTTPS") {
+		t.Fatalf("expected exit 2 refusing non-loopback http with --token, got code=%d err=%s", code, errOut.String())
+	}
+
+	// Loopback http:// with --token is allowed, and redirects must NOT be followed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/other", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		t.Fatalf("send must NOT follow redirect to %s", r.URL.Path)
+	}))
+	defer srv.Close()
+
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"send", "--url", srv.URL + "/ok", "--token", "sh_loop", "--data", "{}"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "HTTP 200") {
+		t.Fatalf("expected loopback http with --token to succeed, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"send", "--url", srv.URL + "/redirect", "--token", "sh_loop", "--data", "{}"}, strings.NewReader(""), &out, &errOut)
+	if code != 1 || !strings.Contains(out.String(), "HTTP 302") {
+		t.Fatalf("expected send to stop at HTTP 302 without following redirect, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+}

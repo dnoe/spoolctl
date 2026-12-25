@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -24,7 +25,7 @@ import (
 )
 
 var (
-	version = "0.2.1"
+	version = "0.2.2"
 	commit  = "dev"
 )
 
@@ -303,15 +304,64 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 
+	var hasStatusCode, hasStatusMin, hasStatusMax, hasLimit bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "status-code":
+			hasStatusCode = true
+		case "status-min":
+			hasStatusMin = true
+		case "status-max":
+			hasStatusMax = true
+		case "limit":
+			hasLimit = true
+		}
+	})
+	if hasLimit && *limit <= 0 {
+		fmt.Fprintf(errOut, "dlq %s: --limit must be > 0\n", sub)
+		return 2
+	}
+	if hasStatusCode && (hasStatusMin || hasStatusMax) {
+		fmt.Fprintf(errOut, "dlq %s: cannot combine --status-code with --status-min or --status-max\n", sub)
+		return 2
+	}
+	if hasStatusCode && (*statusCode < 0 || *statusCode > 599) {
+		fmt.Fprintf(errOut, "dlq %s: --status-code must be between 0 and 599\n", sub)
+		return 2
+	}
+	if hasStatusMin && (*statusMin < 0 || *statusMin > 599) {
+		fmt.Fprintf(errOut, "dlq %s: --status-min must be between 0 and 599\n", sub)
+		return 2
+	}
+	if hasStatusMax && (*statusMax < 0 || *statusMax > 599) {
+		fmt.Fprintf(errOut, "dlq %s: --status-max must be between 0 and 599\n", sub)
+		return 2
+	}
+	if hasStatusMin && hasStatusMax && *statusMin > *statusMax {
+		fmt.Fprintf(errOut, "dlq %s: --status-min cannot exceed --status-max\n", sub)
+		return 2
+	}
+
 	var dlqFilter client.DLQFilter
 	if statusCode != nil {
-		sMin, sMax := *statusMin, *statusMax
-		if *statusCode > 0 {
+		sMin, sMax := 0, 0
+		hMin, hMax := hasStatusMin, hasStatusMax
+		if hasStatusCode {
 			sMin, sMax = *statusCode, *statusCode
+			hMin, hMax = true, true
+		} else {
+			if hasStatusMin {
+				sMin = *statusMin
+			}
+			if hasStatusMax {
+				sMax = *statusMax
+			}
 		}
 		dlqFilter = client.DLQFilter{
 			StatusMin:     sMin,
 			StatusMax:     sMax,
+			HasStatusMin:  hMin,
+			HasStatusMax:  hMax,
 			ErrorContains: *errorContains,
 			Since:         *since,
 			Until:         *until,
@@ -354,7 +404,7 @@ func runDLQ(args []string, out, errOut io.Writer) int {
 				ids = append(ids, p)
 			}
 		}
-		hasFilter := dlqFilter.StatusMin > 0 || dlqFilter.StatusMax > 0 || strings.TrimSpace(dlqFilter.ErrorContains) != "" || dlqFilter.Since > 0 || dlqFilter.Until > 0
+		hasFilter := dlqFilter.HasStatusMin || dlqFilter.HasStatusMax || dlqFilter.StatusMin > 0 || dlqFilter.StatusMax > 0 || strings.TrimSpace(dlqFilter.ErrorContains) != "" || dlqFilter.Since > 0 || dlqFilter.Until > 0
 		if *replayAll && len(ids) > 0 {
 			fmt.Fprintln(errOut, "dlq replay: cannot combine --all with --event")
 			return 2
@@ -399,6 +449,7 @@ func runSend(args []string, in io.Reader, out, errOut io.Writer) int {
 	secret := fs.String("secret", "", "Optional HMAC secret")
 	preset := fs.String("preset", "spoolhook", "Signature preset: spoolhook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify")
 	token := fs.String("token", "", "Optional Authorization: Bearer token")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --url when sending --token (unsafe)")
 	dedupeKey := fs.String("dedupe-key", "", "Optional X-Hook-Dedupe-Key header")
 	orderingKey := fs.String("ordering-key", "", "Optional X-Hook-Ordering-Key header")
 	data := fs.String("data", "", "JSON payload string (or omit to read stdin)")
@@ -413,6 +464,20 @@ func runSend(args []string, in io.Reader, out, errOut io.Writer) int {
 	if strings.TrimSpace(*targetURL) == "" {
 		fmt.Fprintln(errOut, "send requires --url")
 		return 2
+	}
+	if strings.TrimSpace(*token) != "" && !*allowInsecure {
+		u, err := url.Parse(*targetURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			fmt.Fprintln(errOut, "send: invalid --url")
+			return 2
+		}
+		if strings.EqualFold(u.Scheme, "http") {
+			host := strings.ToLower(u.Hostname())
+			if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+				fmt.Fprintln(errOut, "send: refusing to send Bearer token over non-HTTPS non-loopback URL (pass --allow-insecure-http to override)")
+				return 2
+			}
+		}
 	}
 	body, err := readInputBytes(*data, *inputFile, in)
 	if err != nil {
@@ -442,7 +507,12 @@ func runSend(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 		req.Header.Set(hdr, val)
 	}
-	cli := &http.Client{Timeout: 15 * time.Second}
+	cli := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := cli.Do(req)
 	if err != nil {
 		fmt.Fprintf(errOut, "send failed: %v\n", err)

@@ -338,7 +338,10 @@ func deliverOne(ctx context.Context, dst sink.Sink, ev client.LeasedEvent) error
 	meta := sink.EventMeta{
 		EventID:      ev.EventID,
 		QueueID:      ev.QueueID,
+		DeliveryID:   ev.DeliveryID,
 		AttemptCount: ev.AttemptCount,
+		IsReplay:     ev.IsReplay,
+		ReplayCount:  ev.ReplayCount,
 		OrderingKey:  ev.OrderingKey,
 		CreatedAt:    ev.CreatedAt,
 		Headers:      ev.Headers,

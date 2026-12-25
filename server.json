@@ -3,7 +3,7 @@
   "name": "io.github.dnoe/spoolctl",
   "title": "SpoolCtl (Webhook Queue CLI)",
   "description": "SpoolHook webhook queue manager, behind-NAT long-poll pull worker, DLQ replay & MCP server.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "websiteUrl": "https://spoolhook.dev",
   "repository": {
     "url": "https://github.com/dnoe/spoolctl",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/dnoe/spoolctl:0.2.1",
+      "identifier": "ghcr.io/dnoe/spoolctl:0.2.2",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

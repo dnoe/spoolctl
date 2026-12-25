@@ -8,7 +8,10 @@ import "context"
 type EventMeta struct {
 	EventID      string
 	QueueID      string
+	DeliveryID   string
 	AttemptCount int
+	IsReplay     bool
+	ReplayCount  int
 	OrderingKey  string
 	DedupeKey    string
 	CreatedAt    int64
