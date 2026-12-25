@@ -65,3 +65,15 @@ spoolctl dlq delete --queue q_01J... --event evt_01J...
 ## License
 
 MIT
+
+## GitHub Action
+
+Verify HMAC webhook signatures or JSONPath dedupe expressions offline in CI:
+
+```yaml
+- uses: dnoe/spoolctl@main
+  with:
+    command: dedupe-test
+    expr: "$.po_number+$.vendor_id"
+    input: "fixtures/event.json"
+```

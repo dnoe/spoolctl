@@ -1,0 +1,180 @@
+name: "SpoolHook Webhook Verifier & Dedupe Check (spoolctl)"
+author: "Dan Noé (isomerica labs)"
+description: "100% offline HMAC webhook signature verification and JSONPath dedupe expression checker via spoolctl."
+
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  command:
+    description: "Subcommand to run: `verify` or `dedupe-test`."
+    required: false
+    default: "verify"
+  preset:
+    description: "Signature preset for `verify` (`spoolhook`, `hmac_hook`, `hmac_stripe`, `hmac_github`, `hmac_shopify`)."
+    required: false
+    default: "spoolhook"
+  secret:
+    description: "Webhook signing secret for `verify` (pass via `${{ secrets.* }}`)."
+    required: false
+    default: ""
+  signature:
+    description: "Signature header value for `verify`."
+    required: false
+    default: ""
+  expr:
+    description: "JSONPath dedupe expression for `dedupe-test` (e.g. `$.po_number+$.vendor_id`)."
+    required: false
+    default: ""
+  input:
+    description: "Path to payload JSON file."
+    required: true
+  extra-args:
+    description: "Additional CLI flags passed to `spoolctl`."
+    required: false
+    default: ""
+  version:
+    description: "Release version tag, `latest`, or `source` to build from the action repository."
+    required: false
+    default: "latest"
+
+outputs:
+  result:
+    description: "Raw JSON output from spoolctl."
+    value: ${{ steps.run.outputs.result }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve spoolctl binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        REPO="dnoe/spoolctl"
+        BIN_NAME="spoolctl"
+        BIN_DIR="${RUNNER_TEMP:-/tmp}/${BIN_NAME}-bin"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        mkdir -p "$BIN_DIR"
+
+        if [ "$INPUT_VERSION" = "source" ]; then
+          (cd "$ACTION_PATH" && go build -o "$BIN_DIR/$BIN_NAME" "./cmd/$BIN_NAME")
+          chmod +x "$BIN_DIR/$BIN_NAME"
+          echo "bin=$BIN_DIR/$BIN_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=source" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        EXT="tar.gz"
+        case "$OS" in
+          linux|darwin) ;;
+          mingw*|msys*|cygwin*|windows*)
+            OS="windows"
+            EXT="zip"
+            BIN_NAME="spoolctl.exe"
+            ;;
+          *) echo "::error::Unsupported OS: $OS"; exit 1 ;;
+        esac
+
+        RAW_ARCH="$(uname -m)"
+        case "$RAW_ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+          *) echo "::error::Unsupported architecture: $RAW_ARCH"; exit 1 ;;
+        esac
+
+        if [ "$INPUT_VERSION" = "latest" ] || [ -z "$INPUT_VERSION" ]; then
+          FINAL_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+          TAG="${FINAL_URL##*/}"
+          if [ -z "$TAG" ] || [ "$TAG" = "latest" ] || [ "$TAG" = "releases" ]; then
+            echo "::error::Failed to resolve latest release tag for ${REPO} (resolved URL: ${FINAL_URL})"
+            exit 1
+          fi
+        else
+          TAG="v${INPUT_VERSION#v}"
+        fi
+
+        VER="${TAG#v}"
+        ASSET="${BIN_NAME%.exe}_${VER}_${OS}_${ARCH}.${EXT}"
+        BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+        if ! curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"; then
+          ASSET="${BIN_NAME%.exe}_${TAG}_${OS}_${ARCH}.${EXT}"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+        fi
+
+        CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
+        if ! curl -fsSL "${BASE_URL}/checksums.txt" -o "$CHECKSUMS_FILE"; then
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$CHECKSUMS_FILE"
+        fi
+
+        EXPECTED_SHA="$(awk -v f="$ASSET" '{name=$2; sub(/^\*/, "", name); sub(/^.*\//, "", name); if (name == f) {print $1; exit}}' "$CHECKSUMS_FILE")"
+        if [ -z "$EXPECTED_SHA" ]; then
+          echo "::error::Checksum entry for ${ASSET} not found in release checksums"
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        else
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        fi
+        if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+          echo "::error::SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+          exit 1
+        fi
+
+        if [ "$EXT" = "zip" ]; then
+          python3 -m zipfile -e "${TMP_DIR}/${ASSET}" "$BIN_DIR"
+        else
+          tar -xzf "${TMP_DIR}/${ASSET}" -C "$BIN_DIR"
+        fi
+        if [ ! -f "${BIN_DIR}/${BIN_NAME}" ]; then
+          FOUND_BIN="$(find "$BIN_DIR" -type f -name "$BIN_NAME" | head -n 1)"
+          mv "$FOUND_BIN" "${BIN_DIR}/${BIN_NAME}"
+        fi
+        chmod +x "${BIN_DIR}/${BIN_NAME}" || true
+        echo "bin=$BIN_DIR/$BIN_NAME" >> "$GITHUB_OUTPUT"
+        echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+
+    - name: Run spoolctl check (offline)
+      id: run
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.bin }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_PRESET: ${{ inputs.preset }}
+        INPUT_SECRET: ${{ inputs.secret }}
+        INPUT_SIGNATURE: ${{ inputs.signature }}
+        INPUT_EXPR: ${{ inputs.expr }}
+        INPUT_FILE: ${{ inputs.input }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        python3 - <<'PY'
+        import os, shlex, subprocess, sys
+        bin_path = os.environ["BIN_PATH"]
+        cmd_name = (os.environ.get("INPUT_COMMAND") or "verify").strip()
+        extra = shlex.split(os.environ.get("INPUT_EXTRA_ARGS", ""))
+        inp = os.environ["INPUT_FILE"]
+        if cmd_name == "verify":
+            cmd = [bin_path, "verify", "--preset", os.environ["INPUT_PRESET"], "--secret", os.environ["INPUT_SECRET"], "--sig", os.environ["INPUT_SIGNATURE"], "--input", inp, *extra]
+        elif cmd_name == "dedupe-test":
+            cmd = [bin_path, "dedupe-test", "--expr", os.environ["INPUT_EXPR"], "--input", inp, *extra]
+        else:
+            print(f"::error::Unsupported command {cmd_name!r}; expected 'verify' or 'dedupe-test'")
+            sys.exit(1)
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        out = proc.stdout.strip()
+        if gh_out := os.environ.get("GITHUB_OUTPUT"):
+            with open(gh_out, "a", encoding="utf-8") as fh:
+                fh.write("result<<EOF\n" + out + "\nEOF\n")
+        if out:
+            print(out)
+        if proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr)
+        sys.exit(proc.returncode)
+        PY
