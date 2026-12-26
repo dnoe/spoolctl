@@ -118,6 +118,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 	sinkSQLDriver := fs.String("sink-sql-driver", "", "Optional SQL driver override (pgx, mysql, sqlserver, sqlite)")
 	sinkSQLTable := fs.String("sink-sql-table", "spoolhook_events", "Target SQL table name for --sink-sql")
 	sinkSQLAutoCreate := fs.Bool("sink-sql-auto-create", false, "Create target SQL table if missing")
+	allowInsecureSQL := fs.Bool("allow-insecure-sql", false, "Allow non-TLS remote SQL DSNs for --sink-sql (unsafe)")
 	conc := fs.Int("concurrency", 4, "Concurrent delivery workers")
 	waitSec := fs.Int("wait-sec", 20, "Long-poll wait seconds (0-25)")
 	visTimeout := fs.Int("visibility-timeout", 60, "Lease visibility timeout seconds (5-900)")
@@ -197,10 +198,11 @@ func runPull(args []string, out, errOut io.Writer) int {
 		defer ds.Close()
 	} else if strings.TrimSpace(*sinkSQL) != "" {
 		ss, err := sink.NewSQLSink(ctx, sink.SQLConfig{
-			DSN:        *sinkSQL,
-			Driver:     *sinkSQLDriver,
-			Table:      *sinkSQLTable,
-			AutoCreate: *sinkSQLAutoCreate,
+			DSN:              *sinkSQL,
+			Driver:           *sinkSQLDriver,
+			Table:            *sinkSQLTable,
+			AutoCreate:       *sinkSQLAutoCreate,
+			AllowInsecureSQL: *allowInsecureSQL,
 		})
 		if err != nil {
 			fmt.Fprintf(errOut, "pull --sink-sql error: %v\n", err)

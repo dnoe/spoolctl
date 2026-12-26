@@ -2,6 +2,8 @@ package sink
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -140,7 +142,10 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 			return fmt.Errorf("write temp file: %w", wErr)
 		}
 	}
-	_ = tmp.Chmod(0o640)
+	if cErr := tmp.Chmod(0o640); cErr != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", cErr)
+	}
 	if d.fsync {
 		if sErr := tmp.Sync(); sErr != nil {
 			_ = tmp.Close()
@@ -157,7 +162,9 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 			_ = os.Remove(tmpName)
 			cleanup = false
 			if d.fsync {
-				_ = syncDir(d.absDir)
+				if sErr := syncDir(d.absDir); sErr != nil {
+					return fmt.Errorf("fsync sink directory: %w", sErr)
+				}
 			}
 			return nil
 		}
@@ -173,7 +180,9 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 		}
 		cleanup = false
 		if d.fsync {
-			_ = syncDir(d.absDir)
+			if sErr := syncDir(d.absDir); sErr != nil {
+				return fmt.Errorf("fsync sink directory: %w", sErr)
+			}
 		}
 		return nil
 	}
@@ -183,7 +192,9 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 	}
 	cleanup = false
 	if d.fsync {
-		_ = syncDir(d.absDir)
+		if sErr := syncDir(d.absDir); sErr != nil {
+			return fmt.Errorf("fsync sink directory: %w", sErr)
+		}
 	}
 	return nil
 }
@@ -243,19 +254,14 @@ func (d *DirSink) renderFilename(meta EventMeta) string {
 		name = eventID + d.ext
 	}
 	if len(name) > maxRenderedFilenameBytes {
-		suffix := "_" + eventID + d.ext
-		if len(suffix) >= maxRenderedFilenameBytes {
-			// Truncate safely while preserving extension.
-			keep := maxRenderedFilenameBytes - len(d.ext)
-			if keep < 1 {
-				keep = 1
-			}
-			name = eventID[:min(len(eventID), keep)] + d.ext
-		} else {
-			prefixLimit := maxRenderedFilenameBytes - len(suffix)
-			prefix := strings.TrimRight(name[:prefixLimit], "._-")
-			name = prefix + suffix
+		sum := sha256.Sum256([]byte(meta.EventID + "\x00" + name))
+		hashSuffix := "_" + hex.EncodeToString(sum[:6]) + d.ext
+		keep := maxRenderedFilenameBytes - len(hashSuffix)
+		if keep < 1 {
+			keep = 1
 		}
+		prefix := strings.TrimRight(name[:min(len(name), keep)], "._-")
+		name = prefix + hashSuffix
 	}
 	if isWindowsReservedName(name) {
 		name = "_" + name

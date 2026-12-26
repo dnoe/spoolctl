@@ -22,9 +22,10 @@ type Client struct {
 }
 
 type PullRequest struct {
-	MaxEvents         int `json:"max_events,omitempty"`
-	WaitSec           int `json:"wait_sec"`
-	VisibilityTimeout int `json:"visibility_timeout_sec,omitempty"`
+	MaxEvents         int    `json:"max_events,omitempty"`
+	WaitSec           int    `json:"wait_sec"`
+	VisibilityTimeout int    `json:"visibility_timeout_sec,omitempty"`
+	BodyEncoding      string `json:"body_encoding,omitempty"`
 }
 
 type LeasedEvent struct {
@@ -313,7 +314,14 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in any, out an
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxResponseBytes = 32 << 20
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if readErr != nil {
+		return fmt.Errorf("read response: %w", readErr)
+	}
+	if int64(len(raw)) > maxResponseBytes {
+		return fmt.Errorf("response body exceeded %d byte limit", maxResponseBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{
 			StatusCode: resp.StatusCode,

@@ -20,10 +20,26 @@ func TestSQLSinkDSNParsingDDLAndQuoting(t *testing.T) {
 		t.Fatalf("unexpected mysql normalized DSN: %q", dsn)
 	}
 
-	// mssql:// scheme rewritten to sqlserver://
-	drv, dsn, err = resolveSQLDriverAndDSN("", "mssql://sa:pw@db.local:1433?database=hooks")
+	// mssql:// scheme rewritten to sqlserver:// (remote plaintext allowed only with allowInsecure=true)
+	if _, _, err := resolveSQLDriverAndDSN("", "mssql://sa:pw@db.local:1433?database=hooks&encrypt=disable"); err == nil {
+		t.Fatal("expected remote plaintext mssql:// to be rejected without allowInsecure")
+	}
+	drv, dsn, err = resolveSQLDriverAndDSNWithTLS("", "mssql://sa:pw@db.local:1433?database=hooks&encrypt=disable", true)
 	if err != nil || drv != "sqlserver" || !strings.HasPrefix(dsn, "sqlserver://") {
 		t.Fatalf("mssql rewrite failed: drv=%q dsn=%q err=%v", drv, dsn, err)
+	}
+	// Remote postgres:// and mysql:// require TLS unless allowInsecure=true.
+	if _, _, err := resolveSQLDriverAndDSN("", "postgres://u:canary@db.example.com/app"); err == nil || strings.Contains(err.Error(), "canary") {
+		t.Fatalf("expected non-TLS postgres error without secret, got %v", err)
+	}
+	if _, _, err := resolveSQLDriverAndDSN("", "mysql://u:canary@db.example.com/app"); err == nil || strings.Contains(err.Error(), "canary") {
+		t.Fatalf("expected non-TLS mysql error without secret, got %v", err)
+	}
+	if _, _, err := resolveSQLDriverAndDSN("", "postgres://u:pw@db.example.com/app?sslmode=require"); err != nil {
+		t.Fatalf("expected TLS postgres DSN to pass, got %v", err)
+	}
+	if _, _, err := resolveSQLDriverAndDSN("", "mysql://u:pw@db.example.com/app?tls=true"); err != nil {
+		t.Fatalf("expected TLS mysql DSN to pass, got %v", err)
 	}
 
 	// Windows sqlite:///C:/... path normalized
@@ -119,5 +135,39 @@ func TestSQLSinkSQLiteConcurrencyBinaryAndLongKeys(t *testing.T) {
 	defer mem.Close()
 	if err := mem.Deliver(ctx, EventMeta{EventID: "evt_mem_1", QueueID: "q_1"}, []byte(`{}`)); err != nil {
 		t.Fatalf(":memory: Deliver failed: %v", err)
+	}
+
+	// Recycled SQLite connection must retain busy_timeout=5000 via DSN _pragma.
+	s.DB().SetConnMaxLifetime(1)
+	if err := s.DB().PingContext(ctx); err != nil {
+		t.Fatalf("ping after recycle: %v", err)
+	}
+	var busy int
+	if err := s.DB().QueryRowContext(ctx, `PRAGMA busy_timeout;`).Scan(&busy); err != nil {
+		t.Fatalf("query busy_timeout after recycle: %v", err)
+	}
+	if busy < 5000 {
+		t.Fatalf("expected busy_timeout>=5000 on recycled SQLite conn, got %d", busy)
+	}
+}
+
+func TestRedactDSNNoSecretLeak(t *testing.T) {
+	canary := "SUPER_SECRET_CANARY_987654"
+	cases := []string{
+		"mysql://admin:" + canary + "@bad host:3306/db",
+		"mysql://admin:" + canary + "@/missinghost",
+		"mysql://admin:" + canary + "@[unclosed/db",
+		"postgres://admin:" + canary + "@db.example.com:5432/app",
+		"sqlserver://admin:" + canary + "@db.example.com:1433?encrypt=disable",
+		"admin:" + canary + "@tcp(db.example.com:3306)/app",
+		"mysql://user:" + canary + "%ZZ@host/db",
+	}
+	for _, raw := range cases {
+		if r := redactDSN(raw); strings.Contains(r, canary) {
+			t.Fatalf("redactDSN(%q) leaked canary: %q", raw, r)
+		}
+		if _, _, err := resolveSQLDriverAndDSN("", raw); err != nil && strings.Contains(err.Error(), canary) {
+			t.Fatalf("resolveSQLDriverAndDSN leaked canary: %v", err)
+		}
 	}
 }

@@ -25,10 +25,11 @@ var validSQLTableRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-
 
 // SQLConfig configures pure-Go SQL table insertion for pulled webhook events.
 type SQLConfig struct {
-	DSN        string
-	Driver     string // optional: pgx | mysql | sqlserver | sqlite (auto-detected from DSN if omitted)
-	Table      string // default "spoolhook_events"
-	AutoCreate bool
+	DSN              string
+	Driver           string // optional: pgx | mysql | sqlserver | sqlite (auto-detected from DSN if omitted)
+	Table            string // default "spoolhook_events"
+	AutoCreate       bool
+	AllowInsecureSQL bool
 }
 
 // SQLSink inserts pulled events idempotently into PostgreSQL, MySQL, SQL Server, or SQLite
@@ -46,7 +47,7 @@ func NewSQLSink(ctx context.Context, cfg SQLConfig) (*SQLSink, error) {
 	if dsn == "" {
 		return nil, errors.New("sql sink requires non-empty --sink-sql DSN")
 	}
-	driver, normDSN, err := resolveSQLDriverAndDSN(cfg.Driver, dsn)
+	driver, normDSN, err := resolveSQLDriverAndDSNWithTLS(cfg.Driver, dsn, cfg.AllowInsecureSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -58,9 +59,13 @@ func NewSQLSink(ctx context.Context, cfg SQLConfig) (*SQLSink, error) {
 		return nil, fmt.Errorf("invalid SQL table identifier %q", table)
 	}
 
-	db, err := sql.Open(driver, normDSN)
+	openDSN := normDSN
+	if driver == "sqlite" {
+		openDSN = withSQLitePragmas(normDSN)
+	}
+	db, err := sql.Open(driver, openDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sql %s: %w", driver, err)
+		return nil, fmt.Errorf("open sql %s (%s): %s", driver, redactDSN(dsn), scrubSecretsFromError(dsn, err))
 	}
 	if driver == "sqlite" {
 		// Serialize SQLite access to prevent SQLITE_BUSY under concurrent pull workers and keep :memory: consistent.
@@ -76,16 +81,30 @@ func NewSQLSink(ctx context.Context, cfg SQLConfig) (*SQLSink, error) {
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping sql %s: %w", driver, err)
+		return nil, fmt.Errorf("ping sql %s (%s): %s", driver, redactDSN(dsn), scrubSecretsFromError(dsn, err))
 	}
 	if driver == "sqlite" {
-		if _, err := db.ExecContext(pingCtx, `PRAGMA busy_timeout = 5000;`); err != nil {
+		var busyTimeout int
+		if err := db.QueryRowContext(pingCtx, `PRAGMA busy_timeout;`).Scan(&busyTimeout); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("configure sqlite busy_timeout: %w", err)
+			return nil, fmt.Errorf("verify sqlite busy_timeout: %w", err)
 		}
-		lowerDSN := strings.ToLower(strings.TrimSpace(normDSN))
-		if lowerDSN != ":memory:" && !strings.Contains(lowerDSN, "mode=memory") {
-			_, _ = db.ExecContext(pingCtx, `PRAGMA journal_mode = WAL;`)
+		if busyTimeout < 5000 {
+			if _, err := db.ExecContext(pingCtx, `PRAGMA busy_timeout = 5000;`); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("configure sqlite busy_timeout: %w", err)
+			}
+		}
+		if !isSQLiteMemoryDSN(normDSN) {
+			var mode string
+			if err := db.QueryRowContext(pingCtx, `PRAGMA journal_mode = WAL;`).Scan(&mode); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("configure sqlite journal_mode WAL: %w", err)
+			}
+			if !strings.EqualFold(mode, "wal") {
+				_ = db.Close()
+				return nil, fmt.Errorf("configure sqlite journal_mode WAL: got %q", mode)
+			}
 		}
 	}
 
@@ -290,7 +309,202 @@ CREATE TABLE %s (
 	}
 }
 
+func isSQLiteMemoryDSN(dsn string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dsn))
+	return lower == ":memory:" || strings.Contains(lower, "mode=memory")
+}
+
+func withSQLitePragmas(normDSN string) string {
+	trimmed := strings.TrimSpace(normDSN)
+	if strings.EqualFold(trimmed, ":memory:") {
+		return "file::memory:?_pragma=busy_timeout(5000)"
+	}
+	sep := "?"
+	if strings.Contains(trimmed, "?") {
+		sep = "&"
+	}
+	out := trimmed
+	if !strings.Contains(strings.ToLower(out), "busy_timeout") {
+		out += sep + "_pragma=busy_timeout(5000)"
+		sep = "&"
+	}
+	if !isSQLiteMemoryDSN(out) && !strings.Contains(strings.ToLower(out), "journal_mode") {
+		out += sep + "_pragma=journal_mode(WAL)"
+	}
+	return out
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.Trim(host, "[]"))
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// redactDSN strips embedded userinfo/passwords from SQL URLs and Go MySQL DSNs,
+// even when the DSN is syntactically malformed.
+func redactDSN(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "<empty>"
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		scheme := s[:idx]
+		rest := s[idx+3:]
+		// Authority ends at first '/', '?', or '#'.
+		endAuth := len(rest)
+		if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+			endAuth = i
+		}
+		authority := rest[:endAuth]
+		tail := rest[endAuth:]
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			return scheme + "://***@" + authority[at+1:] + tail
+		}
+		// Even without an authority delimiter, if a stray '@' appears anywhere in a malformed URL, omit the prefix.
+		if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+			return scheme + "://***@" + rest[at+1:]
+		}
+		return scheme + "://<redacted>"
+	}
+	// Go MySQL DSN syntax: user:password@tcp(host:port)/db or @unix(/path)/db
+	lower := strings.ToLower(s)
+	for _, marker := range []string{"@tcp(", "@unix("} {
+		if idx := strings.Index(lower, marker); idx >= 0 {
+			return "***" + s[idx:]
+		}
+	}
+	if strings.Contains(s, "@") {
+		return "<redacted>"
+	}
+	return "<redacted>"
+}
+
+func scrubSecretsFromError(rawDSN string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	s := strings.TrimSpace(rawDSN)
+	if s != "" && strings.Contains(msg, s) {
+		msg = strings.ReplaceAll(msg, s, redactDSN(s))
+	}
+	if u, perr := url.Parse(s); perr == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			msg = strings.ReplaceAll(msg, pw, "***")
+		}
+		if usr := u.User.Username(); usr != "" && len(usr) >= 4 {
+			msg = strings.ReplaceAll(msg, usr, "***")
+		}
+	} else if idx := strings.Index(s, "://"); idx >= 0 {
+		rest := s[idx+3:]
+		if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+			cred := rest[:at]
+			if colon := strings.IndexByte(cred, ':'); colon >= 0 {
+				pw := cred[colon+1:]
+				if pw != "" {
+					msg = strings.ReplaceAll(msg, pw, "***")
+				}
+			}
+		}
+	} else if idx := strings.Index(strings.ToLower(s), "@tcp("); idx > 0 {
+		cred := s[:idx]
+		if colon := strings.IndexByte(cred, ':'); colon >= 0 {
+			pw := cred[colon+1:]
+			if pw != "" {
+				msg = strings.ReplaceAll(msg, pw, "***")
+			}
+		}
+	}
+	return msg
+}
+
+func validateRemoteSQLTLS(driver, rawDSN, normDSN string, allowInsecure bool) error {
+	if allowInsecure || driver == "sqlite" {
+		return nil
+	}
+	switch driver {
+	case "pgx":
+		u, err := url.Parse(normDSN)
+		if err != nil {
+			// Key/value libpq DSN
+			lower := strings.ToLower(normDSN)
+			if strings.Contains(lower, "host=localhost") || strings.Contains(lower, "host=127.0.0.1") || strings.Contains(lower, "host=/") {
+				return nil
+			}
+			for _, tok := range strings.Fields(lower) {
+				if strings.HasPrefix(tok, "sslmode=") {
+					mode := strings.TrimPrefix(tok, "sslmode=")
+					if mode == "require" || mode == "verify-ca" || mode == "verify-full" {
+						return nil
+					}
+					return fmt.Errorf("refusing non-TLS remote postgres DSN %s (sslmode=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), mode)
+				}
+			}
+			return fmt.Errorf("refusing non-TLS remote postgres DSN %s (missing sslmode=require); pass --allow-insecure-sql to override", redactDSN(rawDSN))
+		}
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		sslmode := strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode")))
+		switch sslmode {
+		case "require", "verify-ca", "verify-full":
+			return nil
+		default:
+			if sslmode == "" {
+				sslmode = "prefer/unset"
+			}
+			return fmt.Errorf("refusing non-TLS remote postgres DSN %s (sslmode=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), sslmode)
+		}
+	case "mysql":
+		cfg, err := mysqldrv.ParseDSN(normDSN)
+		if err != nil {
+			return fmt.Errorf("invalid mysql DSN %s", redactDSN(rawDSN))
+		}
+		if cfg.Net == "unix" {
+			return nil
+		}
+		host, _, herr := net.SplitHostPort(cfg.Addr)
+		if herr != nil {
+			host = cfg.Addr
+		}
+		if isLoopbackHost(host) {
+			return nil
+		}
+		tlsMode := strings.ToLower(strings.TrimSpace(cfg.TLSConfig))
+		if tlsMode == "" || tlsMode == "false" {
+			return fmt.Errorf("refusing non-TLS remote mysql DSN %s (set tls=true or pass --allow-insecure-sql)", redactDSN(rawDSN))
+		}
+		return nil
+	case "sqlserver":
+		u, err := url.Parse(normDSN)
+		if err != nil {
+			return fmt.Errorf("invalid sqlserver DSN %s", redactDSN(rawDSN))
+		}
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		enc := strings.ToLower(strings.TrimSpace(u.Query().Get("encrypt")))
+		if enc == "disable" || enc == "false" {
+			return fmt.Errorf("refusing non-TLS remote sqlserver DSN %s (encrypt=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), enc)
+		}
+		return nil
+	}
+	return nil
+}
+
 func resolveSQLDriverAndDSN(explicitDriver, rawDSN string) (string, string, error) {
+	return resolveSQLDriverAndDSNWithTLS(explicitDriver, rawDSN, false)
+}
+
+func resolveSQLDriverAndDSNWithTLS(explicitDriver, rawDSN string, allowInsecure bool) (string, string, error) {
 	lower := strings.ToLower(strings.TrimSpace(rawDSN))
 	drv := strings.ToLower(strings.TrimSpace(explicitDriver))
 	switch drv {
@@ -346,7 +560,7 @@ func resolveSQLDriverAndDSN(explicitDriver, rawDSN string) (string, string, erro
 		if strings.HasPrefix(lower, "mysql://") {
 			u, err := url.Parse(normDSN)
 			if err != nil || u.Hostname() == "" {
-				return "", "", fmt.Errorf("invalid mysql URL %q", rawDSN)
+				return "", "", fmt.Errorf("invalid mysql URL %s", redactDSN(rawDSN))
 			}
 			cfg := mysqldrv.NewConfig()
 			cfg.Net = "tcp"
@@ -366,6 +580,10 @@ func resolveSQLDriverAndDSN(explicitDriver, rawDSN string) (string, string, erro
 			if q.Get("charset") == "" {
 				q.Set("charset", "utf8mb4")
 			}
+			if tlsVal := strings.TrimSpace(q.Get("tls")); tlsVal != "" {
+				cfg.TLSConfig = tlsVal
+				q.Del("tls")
+			}
 			if len(q) > 0 {
 				cfg.Params = make(map[string]string, len(q))
 				for k, vals := range q {
@@ -376,6 +594,9 @@ func resolveSQLDriverAndDSN(explicitDriver, rawDSN string) (string, string, erro
 			}
 			normDSN = cfg.FormatDSN()
 		}
+	}
+	if err := validateRemoteSQLTLS(drv, rawDSN, normDSN, allowInsecure); err != nil {
+		return "", "", err
 	}
 	return drv, normDSN, nil
 }

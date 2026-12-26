@@ -105,3 +105,25 @@ func TestDLQFilterZeroStatusEmittedWhenHasStatusFlagsSet(t *testing.T) {
 		t.Fatalf("expected status_min:0 and status_max:0 in replay body, got %q", gotReplayBody)
 	}
 }
+
+func TestClientRejectsOversizedResponseExplicitly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 1<<20)
+		for i := range chunk {
+			chunk[i] = ' '
+		}
+		// Write 33 MiB (> 32 MiB limit) to trigger explicit limit sentinel error.
+		for range 33 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	cli := New(srv.URL, "key")
+	_, err := cli.Pull(context.Background(), "q_1", PullRequest{MaxEvents: 32, BodyEncoding: "base64"})
+	if err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected explicit byte-limit error, got %v", err)
+	}
+}

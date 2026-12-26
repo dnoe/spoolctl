@@ -176,6 +176,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 			MaxEvents:         reqMax,
 			WaitSec:           waitSec,
 			VisibilityTimeout: vis,
+			BodyEncoding:      "base64",
 		})
 		pulledAt := time.Now()
 		if err != nil {

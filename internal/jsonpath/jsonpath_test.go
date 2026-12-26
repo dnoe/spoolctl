@@ -8,12 +8,33 @@ func TestExtractSingleAndComposite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Extract: %v", err)
 	}
-	want := "9007199254740993\x1fV-42\x1fB2"
+	want := "\x1f16:90071992547409934:V-422:B2"
 	if k != want {
 		t.Fatalf("got %q want %q", k, want)
 	}
 	if err := Validate("$.a['x-y'].b"); err != nil {
 		t.Fatalf("Validate quoted key: %v", err)
+	}
+	// Bracketed key containing '+' and \uXXXX escape.
+	k2, err := Extract("$['a+b']+$.c", []byte(`{"a+b":"v1","c":"v2"}`))
+	if err != nil || k2 != "\x1f2:v12:v2" {
+		t.Fatalf("bracket '+' composite got (%q, %v)", k2, err)
+	}
+	k3, err := Extract("$['\\u0061+b']", []byte(`{"a+b":"ok"}`))
+	if err != nil || k3 != "ok" {
+		t.Fatalf("unicode escape got (%q, %v)", k3, err)
+	}
+	// Embedded \x1f values must never collide across distinct composite tuples.
+	c1, err := Extract("$.a+$.b", []byte("{\"a\":\"x\\u001fy\",\"b\":\"z\"}"))
+	if err != nil {
+		t.Fatalf("c1: %v", err)
+	}
+	c2, err := Extract("$.a+$.b", []byte("{\"a\":\"x\",\"b\":\"y\\u001fz\"}"))
+	if err != nil {
+		t.Fatalf("c2: %v", err)
+	}
+	if c1 == c2 || HashKey(c1) == HashKey(c2) {
+		t.Fatalf("expected distinct composite keys with embedded \\x1f, got %q == %q", c1, c2)
 	}
 }
 

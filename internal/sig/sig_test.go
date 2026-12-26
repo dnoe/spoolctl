@@ -111,3 +111,19 @@ func TestVerifySpoolHookHeaderBoundsAndDuplicates(t *testing.T) {
 		t.Fatalf("expected oversized header (>4096 bytes) to be rejected")
 	}
 }
+
+func TestSignHeaderRejectsEmptySecretAndNonPositiveTS(t *testing.T) {
+	body := []byte(`{"ok":true}`)
+	for _, p := range []string{PresetSpoolHook, PresetHook, PresetStripe, PresetGitHub, PresetShopify} {
+		if _, _, err := SignHeader(p, "", 1700000000, body); err == nil {
+			t.Fatalf("expected SignHeader(%s) to reject empty secret", p)
+		}
+	}
+	for _, p := range []string{PresetSpoolHook, PresetHook, PresetStripe} {
+		for _, ts := range []int64{0, -1, math.MinInt64} {
+			if _, _, err := SignHeader(p, "whsec_ok", ts, body); err == nil {
+				t.Fatalf("expected SignHeader(%s) to reject ts=%d", p, ts)
+			}
+		}
+	}
+}

@@ -47,13 +47,25 @@ func TestDirSinkHardeningGuardsAndConcurrency(t *testing.T) {
 	}
 	_ = name
 
-	// Very long dedupe_key capped <= 240 bytes while preserving event_id and extension.
+	// Very long dedupe_key capped <= 240 bytes with deterministic hash suffix and extension.
 	longName := s.renderFilename(EventMeta{
 		EventID:   "evt_keep",
 		DedupeKey: strings.Repeat("a", 400),
 	})
-	if len(longName) > maxRenderedFilenameBytes || !strings.HasSuffix(longName, "_evt_keep.json") {
+	if len(longName) > maxRenderedFilenameBytes || !strings.HasSuffix(longName, ".json") {
 		t.Fatalf("unexpected capped filename (len=%d): %q", len(longName), longName)
+	}
+
+	// Two >240-byte event_ids sharing identical prefixes must never collide.
+	idA := strings.Repeat("p", 260) + "_A"
+	idB := strings.Repeat("p", 260) + "_B"
+	nameA := s.renderFilename(EventMeta{EventID: idA})
+	nameB := s.renderFilename(EventMeta{EventID: idB})
+	if len(nameA) > maxRenderedFilenameBytes || len(nameB) > maxRenderedFilenameBytes {
+		t.Fatalf("long event_id filename exceeded cap: lenA=%d lenB=%d", len(nameA), len(nameB))
+	}
+	if nameA == nameB {
+		t.Fatalf("colliding filenames for distinct >240-byte event_ids: %q", nameA)
 	}
 
 	// Concurrent SkipIfExists delivery must preserve the winning payload without clobbering.
