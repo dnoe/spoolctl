@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -135,13 +136,13 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 			}
 			continue
 		}
+		if !idPresent {
+			continue
+		}
 		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
 			if err := enc.Encode(rpcResp{JSONRPC: "2.0", ID: safeID(req.ID), Error: &rpcError{Code: -32600, Message: "invalid request"}}); err != nil {
 				return err
 			}
-			continue
-		}
-		if !idPresent {
 			continue
 		}
 		resp := handle(req, version)
@@ -237,11 +238,27 @@ func handle(req rpcReq, version string) rpcResp {
 }
 
 func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
-	str := func(k string) string {
-		if v, ok := args[k].(string); ok {
-			return v
+	reqStr := func(k string) (string, error) {
+		raw, ok := args[k]
+		if !ok || raw == nil {
+			return "", fmt.Errorf("%s is required and must be a string", k)
 		}
-		return ""
+		v, ok := raw.(string)
+		if !ok {
+			return "", fmt.Errorf("%s must be a string", k)
+		}
+		return v, nil
+	}
+	optStr := func(k string) (string, error) {
+		raw, ok := args[k]
+		if !ok || raw == nil {
+			return "", nil
+		}
+		v, ok := raw.(string)
+		if !ok {
+			return "", fmt.Errorf("%s must be a string", k)
+		}
+		return v, nil
 	}
 	reply := func(v any, isErr bool) rpcResp {
 		b, _ := json.MarshalIndent(v, "", "  ")
@@ -256,12 +273,36 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 	}
 	switch name {
 	case "dedupe_test":
-		key, err := jsonpath.Extract(str("expr"), []byte(str("payload")))
+		expr, err := reqStr("expr")
+		if err != nil {
+			return reply(map[string]any{"matched": false, "error": err.Error()}, true)
+		}
+		payload, err := reqStr("payload")
+		if err != nil {
+			return reply(map[string]any{"matched": false, "error": err.Error()}, true)
+		}
+		key, err := jsonpath.Extract(expr, []byte(payload))
 		if err != nil {
 			return reply(map[string]any{"matched": false, "error": err.Error()}, true)
 		}
 		return reply(map[string]any{"matched": true, "key": key, "hash": jsonpath.HashKey(key)}, false)
 	case "verify_signature":
+		preset, err := optStr("preset")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		secret, err := reqStr("secret")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		signature, err := reqStr("signature")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		payload, err := reqStr("payload")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
 		maxAge := 300 * time.Second
 		if rawAge, exists := args["max_age_sec"]; exists && rawAge != nil {
 			n, ok := rawAge.(json.Number)
@@ -274,13 +315,24 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 			}
 			maxAge = time.Duration(sec) * time.Second
 		}
-		err := sig.VerifyHeader(str("preset"), str("secret"), str("signature"), []byte(str("payload")), time.Now(), maxAge)
-		if err != nil {
+		if err := sig.VerifyHeader(preset, secret, signature, []byte(payload), time.Now(), maxAge); err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
 		}
 		return reply(map[string]any{"valid": true}, false)
 	case "sign_webhook":
-		hdr, val, err := sig.SignHeader(str("preset"), str("secret"), time.Now().Unix(), []byte(str("payload")))
+		preset, err := optStr("preset")
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		secret, err := reqStr("secret")
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		payload, err := reqStr("payload")
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		hdr, val, err := sig.SignHeader(preset, secret, time.Now().Unix(), []byte(payload))
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}

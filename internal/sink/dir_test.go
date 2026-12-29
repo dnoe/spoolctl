@@ -12,9 +12,22 @@ import (
 
 func TestDirSinkHardeningGuardsAndConcurrency(t *testing.T) {
 	dir := t.TempDir()
-	// Seed a legacy stale temp file to verify startup cleanup.
+	// Seed a legacy stale temp file (older than 1h) and an active fresh sibling temp file.
 	stale := filepath.Join(dir, ".spool-legacy.tmp")
 	if err := os.WriteFile(stale, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nowRef := time.Unix(1700000000, 0).UTC()
+	oldTime := nowRef.Add(-2 * time.Hour)
+	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	fresh := filepath.Join(dir, ".spool-active.tmp")
+	if err := os.WriteFile(fresh, []byte("in-flight"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	freshTime := nowRef.Add(-5 * time.Minute)
+	if err := os.Chtimes(fresh, freshTime, freshTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -28,7 +41,7 @@ func TestDirSinkHardeningGuardsAndConcurrency(t *testing.T) {
 		FilenameTemplate: "{dedupe_key}_{event_id}{ext}",
 		Extension:        ".json",
 		SkipIfExists:     true,
-		Now:              func() time.Time { return time.Unix(1700000000, 0).UTC() },
+		Now:              func() time.Time { return nowRef },
 	})
 	if err != nil {
 		t.Fatalf("NewDirSink: %v", err)
@@ -38,10 +51,13 @@ func TestDirSinkHardeningGuardsAndConcurrency(t *testing.T) {
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("expected stale temp file removed on startup")
 	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("expected fresh sibling temp file preserved on startup, got err=%v", err)
+	}
 
 	// Windows reserved DOS device name gets prefixed with "_"
 	name := s.renderFilename(EventMeta{EventID: "evt1"})
-	s2, _ := NewDirSink(DirConfig{Dir: dir, FilenameTemplate: "CON{ext}"})
+	s2, _ := NewDirSink(DirConfig{Dir: dir, FilenameTemplate: "CON{ext}", Now: func() time.Time { return nowRef }})
 	if res := s2.renderFilename(EventMeta{EventID: "evt1"}); res != "_CON.json" {
 		t.Fatalf("expected _CON.json for Windows reserved name, got %q", res)
 	}

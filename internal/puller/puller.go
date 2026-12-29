@@ -19,6 +19,9 @@ import (
 )
 
 const (
+	// MaxConcurrency caps worker goroutines spawned by puller.Run.
+	MaxConcurrency = 64
+
 	maxOnceTransientPullErrors = 3
 	maxPullBackoff             = 30 * time.Second
 	ackTimeout                 = 10 * time.Second
@@ -59,6 +62,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	conc := cfg.Concurrency
 	if conc <= 0 {
 		conc = 4
+	}
+	if conc > MaxConcurrency {
+		return st, fmt.Errorf("concurrency must be between 1 and %d", MaxConcurrency)
 	}
 	batch := cfg.MaxBatch
 	if batch <= 0 {
@@ -214,6 +220,13 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		}
 		leaseDeadline := pulledAt.Add(time.Duration(vis) * time.Second)
 		for _, ev := range events {
+			deadline := leaseDeadline
+			if ev.LeaseExpires > 0 {
+				srvDeadline := time.Unix(ev.LeaseExpires, 0)
+				if srvDeadline.After(pulledAt) && srvDeadline.Before(deadline) {
+					deadline = srvDeadline
+				}
+			}
 			mu.Lock()
 			st.Pulled++
 			mu.Unlock()
@@ -274,7 +287,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				mu.Lock()
 				st.Nacked++
 				mu.Unlock()
-			}(ev, leaseDeadline)
+			}(ev, deadline)
 		}
 	}
 	wg.Wait()

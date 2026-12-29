@@ -10,12 +10,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	maxRenderedFilenameBytes = 240
 	stagingDirName           = ".spool-tmp"
+	defaultStaleTempAge      = 1 * time.Hour
 )
 
 // DirConfig configures atomic hot-folder file delivery via temp-file + fsync + atomic link/rename.
@@ -25,6 +29,7 @@ type DirConfig struct {
 	Extension        string // default ".json"
 	DisableFsync     bool
 	SkipIfExists     bool
+	StaleTempAge     time.Duration // default 1h; startup sweep only removes .spool-*.tmp older than this
 	Now              func() time.Time
 }
 
@@ -37,6 +42,8 @@ type DirSink struct {
 	fsync        bool
 	skipIfExists bool
 	now          func() time.Time
+	skipMu       sync.Mutex
+	linkFn       func(oldname, newname string) error
 }
 
 // NewDirSink validates configuration, ensures Dir and staging dir exist, sweeps stale temp files, and constructs a DirSink.
@@ -45,20 +52,6 @@ func NewDirSink(cfg DirConfig) (*DirSink, error) {
 	if rawDir == "" {
 		return nil, errors.New("dir sink requires non-empty --sink-dir")
 	}
-	absDir, err := filepath.Abs(rawDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve dir %q: %w", rawDir, err)
-	}
-	if err := os.MkdirAll(absDir, 0o750); err != nil {
-		return nil, fmt.Errorf("create sink directory %q: %w", absDir, err)
-	}
-	tmpDir := filepath.Join(absDir, stagingDirName)
-	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
-		return nil, fmt.Errorf("create staging directory %q: %w", tmpDir, err)
-	}
-	sweepStaleTempFiles(tmpDir)
-	sweepStaleTempFiles(absDir)
-
 	rawExt := strings.TrimSpace(cfg.Extension)
 	if rawExt == "" {
 		rawExt = ".json"
@@ -74,13 +67,32 @@ func NewDirSink(cfg DirConfig) (*DirSink, error) {
 	if ext == "." || strings.Contains(ext, "..") {
 		return nil, fmt.Errorf("invalid file extension %q", cfg.Extension)
 	}
-	tmpl := strings.TrimSpace(cfg.FilenameTemplate)
-	if tmpl == "" {
-		tmpl = "{timestamp_ms}_{event_id}{ext}"
+	absDir, err := filepath.Abs(rawDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve dir %q: %w", rawDir, err)
+	}
+	if err := os.MkdirAll(absDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create sink directory %q: %w", absDir, err)
+	}
+	tmpDir := filepath.Join(absDir, stagingDirName)
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create staging directory %q: %w", tmpDir, err)
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	staleAge := cfg.StaleTempAge
+	if staleAge <= 0 {
+		staleAge = defaultStaleTempAge
+	}
+	cutoff := nowFn().Add(-staleAge)
+	sweepStaleTempFiles(tmpDir, cutoff)
+	sweepStaleTempFiles(absDir, cutoff)
+
+	tmpl := strings.TrimSpace(cfg.FilenameTemplate)
+	if tmpl == "" {
+		tmpl = "{timestamp_ms}_{event_id}{ext}"
 	}
 	return &DirSink{
 		absDir:       absDir,
@@ -90,10 +102,11 @@ func NewDirSink(cfg DirConfig) (*DirSink, error) {
 		fsync:        !cfg.DisableFsync,
 		skipIfExists: cfg.SkipIfExists,
 		now:          nowFn,
+		linkFn:       os.Link,
 	}, nil
 }
 
-func sweepStaleTempFiles(dir string) {
+func sweepStaleTempFiles(dir string, olderThan time.Time) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -103,7 +116,14 @@ func sweepStaleTempFiles(dir string) {
 			continue
 		}
 		nm := ent.Name()
-		if strings.HasPrefix(nm, ".spool-") && strings.HasSuffix(nm, ".tmp") {
+		if !strings.HasPrefix(nm, ".spool-") || !strings.HasSuffix(nm, ".tmp") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(olderThan) {
 			_ = os.Remove(filepath.Join(dir, nm))
 		}
 	}
@@ -157,7 +177,11 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 	}
 
 	if d.skipIfExists {
-		err := os.Link(tmpName, target)
+		linkFn := d.linkFn
+		if linkFn == nil {
+			linkFn = os.Link
+		}
+		err := linkFn(tmpName, target)
 		if err == nil {
 			_ = os.Remove(tmpName)
 			cleanup = false
@@ -171,9 +195,22 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 		if errors.Is(err, os.ErrExist) {
 			return nil
 		}
-		// Fallback for filesystems that do not support hardlinks.
+		if !isHardlinkUnsupportedErr(err) {
+			return fmt.Errorf("link temp file to %q: %w", target, err)
+		}
+		// Fallback for filesystems that do not support hardlinks: serialize via
+		// in-process mutex + cross-process O_CREATE|O_EXCL staging lock file.
+		d.skipMu.Lock()
+		defer d.skipMu.Unlock()
+		unlock, lErr := d.acquireTargetLock(ctx, filename)
+		if lErr != nil {
+			return lErr
+		}
+		defer unlock()
 		if _, statErr := os.Lstat(target); statErr == nil {
 			return nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("stat target %q: %w", target, statErr)
 		}
 		if rErr := os.Rename(tmpName, target); rErr != nil {
 			return fmt.Errorf("place temp file to %q: %w", target, rErr)
@@ -197,6 +234,38 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 		}
 	}
 	return nil
+}
+
+func isHardlinkUnsupportedErr(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EXDEV)
+}
+
+func (d *DirSink) acquireTargetLock(ctx context.Context, filename string) (func(), error) {
+	sum := sha256.Sum256([]byte(filename))
+	lockPath := filepath.Join(d.tmpDir, ".lock-"+hex.EncodeToString(sum[:12]))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("acquire target lock: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for target lock %q", filename)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func syncDir(dir string) error {
@@ -260,13 +329,25 @@ func (d *DirSink) renderFilename(meta EventMeta) string {
 		if keep < 1 {
 			keep = 1
 		}
-		prefix := strings.TrimRight(name[:min(len(name), keep)], "._-")
+		prefix := truncateUTF8Bytes(name, keep)
+		prefix = strings.TrimRight(prefix, "._-")
 		name = prefix + hashSuffix
 	}
 	if isWindowsReservedName(name) {
 		name = "_" + name
 	}
 	return name
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func sanitizeTemplateResult(s string) string {

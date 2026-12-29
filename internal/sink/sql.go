@@ -414,16 +414,145 @@ func scrubSecretsFromError(rawDSN string, err error) string {
 				}
 			}
 		}
-	} else if idx := strings.Index(strings.ToLower(s), "@tcp("); idx > 0 {
-		cred := s[:idx]
-		if colon := strings.IndexByte(cred, ':'); colon >= 0 {
-			pw := cred[colon+1:]
-			if pw != "" {
-				msg = strings.ReplaceAll(msg, pw, "***")
+	} else {
+		lowerS := strings.ToLower(s)
+		scrubbed := false
+		for _, marker := range []string{"@tcp(", "@unix("} {
+			if idx := strings.Index(lowerS, marker); idx > 0 {
+				cred := s[:idx]
+				if colon := strings.IndexByte(cred, ':'); colon >= 0 {
+					pw := cred[colon+1:]
+					if pw != "" {
+						msg = strings.ReplaceAll(msg, pw, "***")
+					}
+				}
+				scrubbed = true
+				break
+			}
+		}
+		if !scrubbed {
+			if kv, err := parseLibpqDSN(s); err == nil {
+				for _, pw := range kv["password"] {
+					if pw != "" {
+						msg = strings.ReplaceAll(msg, pw, "***")
+					}
+				}
 			}
 		}
 	}
 	return msg
+}
+
+// parseLibpqDSN parses whitespace-separated libpq key=value pairs supporting
+// single-quoted values with \' and \\ escaping.
+func parseLibpqDSN(s string) (map[string][]string, error) {
+	out := make(map[string][]string)
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		kStart := i
+		for i < n && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+			i++
+		}
+		key := strings.ToLower(strings.TrimSpace(s[kStart:i]))
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if key == "" || i >= n || s[i] != '=' {
+			return nil, fmt.Errorf("invalid libpq DSN syntax")
+		}
+		i++ // skip '='
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		var val string
+		if i < n && s[i] == '\'' {
+			i++ // skip opening quote
+			var b strings.Builder
+			closed := false
+			for i < n {
+				c := s[i]
+				if c == '\\' && i+1 < n {
+					i++
+					b.WriteByte(s[i])
+					i++
+					continue
+				}
+				if c == '\'' {
+					i++
+					closed = true
+					break
+				}
+				b.WriteByte(c)
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated quoted value in libpq DSN")
+			}
+			val = b.String()
+		} else {
+			vStart := i
+			for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '\v' && s[i] != '\f' {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			rawVal := s[vStart:i]
+			if strings.ContainsRune(rawVal, '\\') {
+				var b strings.Builder
+				for j := 0; j < len(rawVal); j++ {
+					if rawVal[j] == '\\' && j+1 < len(rawVal) {
+						j++
+					}
+					b.WriteByte(rawVal[j])
+				}
+				val = b.String()
+			} else {
+				val = rawVal
+			}
+		}
+		out[key] = append(out[key], val)
+	}
+	return out, nil
+}
+
+func isLocalPostgresHostEntry(h string, allowUnix bool) bool {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return true
+	}
+	if allowUnix && strings.HasPrefix(h, "/") {
+		return true
+	}
+	return isLoopbackHost(h)
+}
+
+func stripOptionalPort(hostPort string) string {
+	hp := strings.TrimSpace(hostPort)
+	if hp == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(hp); err == nil {
+		return h
+	}
+	return hp
+}
+
+func isValidStrictSSLMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "require", "verify-ca", "verify-full":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateRemoteSQLTLS(driver, rawDSN, normDSN string, allowInsecure bool) error {
@@ -432,37 +561,89 @@ func validateRemoteSQLTLS(driver, rawDSN, normDSN string, allowInsecure bool) er
 	}
 	switch driver {
 	case "pgx":
-		u, err := url.Parse(normDSN)
-		if err != nil {
-			// Key/value libpq DSN
-			lower := strings.ToLower(normDSN)
-			if strings.Contains(lower, "host=localhost") || strings.Contains(lower, "host=127.0.0.1") || strings.Contains(lower, "host=/") {
-				return nil
+		lower := strings.ToLower(strings.TrimSpace(normDSN))
+		isURL := strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://")
+		if !isURL {
+			kv, err := parseLibpqDSN(normDSN)
+			if err != nil {
+				return fmt.Errorf("invalid postgres DSN %s", redactDSN(rawDSN))
 			}
-			for _, tok := range strings.Fields(lower) {
-				if strings.HasPrefix(tok, "sslmode=") {
-					mode := strings.TrimPrefix(tok, "sslmode=")
-					if mode == "require" || mode == "verify-ca" || mode == "verify-full" {
-						return nil
+			allLocal := true
+			for _, rawHost := range kv["host"] {
+				for _, part := range strings.Split(rawHost, ",") {
+					if !isLocalPostgresHostEntry(part, true) {
+						allLocal = false
 					}
-					return fmt.Errorf("refusing non-TLS remote postgres DSN %s (sslmode=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), mode)
 				}
 			}
-			return fmt.Errorf("refusing non-TLS remote postgres DSN %s (missing sslmode=require); pass --allow-insecure-sql to override", redactDSN(rawDSN))
-		}
-		if isLoopbackHost(u.Hostname()) {
-			return nil
-		}
-		sslmode := strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode")))
-		switch sslmode {
-		case "require", "verify-ca", "verify-full":
-			return nil
-		default:
-			if sslmode == "" {
-				sslmode = "prefer/unset"
+			for _, rawAddr := range kv["hostaddr"] {
+				for _, part := range strings.Split(rawAddr, ",") {
+					if !isLocalPostgresHostEntry(part, false) {
+						allLocal = false
+					}
+				}
 			}
-			return fmt.Errorf("refusing non-TLS remote postgres DSN %s (sslmode=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), sslmode)
+			if allLocal {
+				return nil
+			}
+			modes := kv["sslmode"]
+			mode := ""
+			if len(modes) > 0 {
+				mode = strings.ToLower(strings.TrimSpace(modes[len(modes)-1]))
+			}
+			if isValidStrictSSLMode(mode) {
+				return nil
+			}
+			if mode == "" {
+				return fmt.Errorf("refusing non-TLS remote postgres DSN %s (missing sslmode=require); pass --allow-insecure-sql to override", redactDSN(rawDSN))
+			}
+			return fmt.Errorf("refusing non-TLS remote postgres DSN %s (sslmode=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), mode)
 		}
+		u, err := url.Parse(normDSN)
+		if err != nil {
+			return fmt.Errorf("invalid postgres URL %s", redactDSN(rawDSN))
+		}
+		allLocal := true
+		for _, part := range strings.Split(u.Host, ",") {
+			if !isLocalPostgresHostEntry(stripOptionalPort(part), true) {
+				allLocal = false
+			}
+		}
+		var sslmode string
+		for k, vals := range u.Query() {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "host":
+				for _, v := range vals {
+					for _, part := range strings.Split(v, ",") {
+						if !isLocalPostgresHostEntry(part, true) {
+							allLocal = false
+						}
+					}
+				}
+			case "hostaddr":
+				for _, v := range vals {
+					for _, part := range strings.Split(v, ",") {
+						if !isLocalPostgresHostEntry(part, false) {
+							allLocal = false
+						}
+					}
+				}
+			case "sslmode":
+				if len(vals) > 0 {
+					sslmode = strings.ToLower(strings.TrimSpace(vals[len(vals)-1]))
+				}
+			}
+		}
+		if allLocal {
+			return nil
+		}
+		if isValidStrictSSLMode(sslmode) {
+			return nil
+		}
+		if sslmode == "" {
+			sslmode = "prefer/unset"
+		}
+		return fmt.Errorf("refusing non-TLS remote postgres DSN %s (sslmode=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), sslmode)
 	case "mysql":
 		cfg, err := mysqldrv.ParseDSN(normDSN)
 		if err != nil {
@@ -479,21 +660,99 @@ func validateRemoteSQLTLS(driver, rawDSN, normDSN string, allowInsecure bool) er
 			return nil
 		}
 		tlsMode := strings.ToLower(strings.TrimSpace(cfg.TLSConfig))
-		if tlsMode == "" || tlsMode == "false" {
+		if tlsMode == "" || tlsMode == "false" || tlsMode == "skip-verify" || tlsMode == "preferred" {
 			return fmt.Errorf("refusing non-TLS remote mysql DSN %s (set tls=true or pass --allow-insecure-sql)", redactDSN(rawDSN))
 		}
 		return nil
 	case "sqlserver":
-		u, err := url.Parse(normDSN)
-		if err != nil {
-			return fmt.Errorf("invalid sqlserver DSN %s", redactDSN(rawDSN))
-		}
-		if isLoopbackHost(u.Hostname()) {
+		lower := strings.ToLower(strings.TrimSpace(normDSN))
+		if strings.HasPrefix(lower, "sqlserver://") {
+			u, err := url.Parse(normDSN)
+			if err != nil {
+				return fmt.Errorf("invalid sqlserver DSN %s", redactDSN(rawDSN))
+			}
+			if isLoopbackHost(u.Hostname()) {
+				return nil
+			}
+			var enc, trust string
+			for k, vals := range u.Query() {
+				if len(vals) == 0 {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "encrypt":
+					enc = strings.ToLower(strings.TrimSpace(vals[len(vals)-1]))
+				case "trustservercertificate":
+					trust = strings.ToLower(strings.TrimSpace(vals[len(vals)-1]))
+				}
+			}
+			if enc != "true" && enc != "strict" {
+				if enc == "" {
+					enc = "unset"
+				}
+				return fmt.Errorf("refusing non-TLS remote sqlserver DSN %s (encrypt=%s; require encrypt=true&trustservercertificate=false); pass --allow-insecure-sql to override", redactDSN(rawDSN), enc)
+			}
+			if trust != "false" {
+				if trust == "" {
+					trust = "unset"
+				}
+				return fmt.Errorf("refusing remote sqlserver DSN without certificate verification %s (trustservercertificate=%s; require trustservercertificate=false); pass --allow-insecure-sql to override", redactDSN(rawDSN), trust)
+			}
 			return nil
 		}
-		enc := strings.ToLower(strings.TrimSpace(u.Query().Get("encrypt")))
-		if enc == "disable" || enc == "false" {
-			return fmt.Errorf("refusing non-TLS remote sqlserver DSN %s (encrypt=%s); pass --allow-insecure-sql to override", redactDSN(rawDSN), enc)
+		// ADO.NET semicolon key=value DSN
+		var hosts []string
+		var enc, trust string
+		for _, part := range strings.Split(normDSN, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			eq := strings.IndexByte(part, '=')
+			if eq <= 0 {
+				return fmt.Errorf("invalid sqlserver DSN %s", redactDSN(rawDSN))
+			}
+			k := strings.ToLower(strings.TrimSpace(part[:eq]))
+			v := strings.TrimSpace(part[eq+1:])
+			switch k {
+			case "server", "data source", "addr", "address", "network address":
+				h := v
+				if idx := strings.IndexByte(h, ','); idx >= 0 {
+					h = h[:idx]
+				}
+				if idx := strings.IndexByte(h, '\\'); idx >= 0 {
+					h = h[:idx]
+				}
+				hosts = append(hosts, h)
+			case "encrypt":
+				enc = strings.ToLower(v)
+			case "trustservercertificate":
+				trust = strings.ToLower(v)
+			}
+		}
+		if len(hosts) == 0 {
+			return fmt.Errorf("refusing remote sqlserver DSN without server host %s", redactDSN(rawDSN))
+		}
+		allLocal := true
+		for _, h := range hosts {
+			if !isLoopbackHost(stripOptionalPort(h)) {
+				allLocal = false
+			}
+		}
+		if allLocal {
+			return nil
+		}
+		if enc != "true" && enc != "strict" {
+			if enc == "" {
+				enc = "unset"
+			}
+			return fmt.Errorf("refusing non-TLS remote sqlserver DSN %s (encrypt=%s; require encrypt=true;trustservercertificate=false); pass --allow-insecure-sql to override", redactDSN(rawDSN), enc)
+		}
+		if trust != "false" {
+			if trust == "" {
+				trust = "unset"
+			}
+			return fmt.Errorf("refusing remote sqlserver DSN without certificate verification %s (trustservercertificate=%s; require trustservercertificate=false); pass --allow-insecure-sql to override", redactDSN(rawDSN), trust)
 		}
 		return nil
 	}

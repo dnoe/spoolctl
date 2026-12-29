@@ -139,8 +139,8 @@ func runPull(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "pull: --wait-sec must be between 0 and 25")
 		return 2
 	}
-	if *conc < 1 {
-		fmt.Fprintln(errOut, "pull: --concurrency must be >= 1")
+	if *conc < 1 || *conc > puller.MaxConcurrency {
+		fmt.Fprintf(errOut, "pull: --concurrency must be between 1 and %d\n", puller.MaxConcurrency)
 		return 2
 	}
 	if *visTimeout < 5 || *visTimeout > 900 {
@@ -602,19 +602,34 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 }
 
 func readInputBytes(inline, path string, stdin io.Reader) ([]byte, error) {
+	const maxInputBytes = 4 << 20
 	if inline != "" {
+		if len(inline) > maxInputBytes {
+			return nil, fmt.Errorf("inline payload exceeds %d bytes", maxInputBytes)
+		}
 		return []byte(inline), nil
 	}
 	if strings.TrimSpace(path) != "" {
-		return os.ReadFile(path)
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, maxInputBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > maxInputBytes {
+			return nil, fmt.Errorf("input file payload exceeds %d bytes", maxInputBytes)
+		}
+		return b, nil
 	}
-	const maxStdin = 4 << 20
-	b, err := io.ReadAll(io.LimitReader(stdin, maxStdin+1))
+	b, err := io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(b) > maxStdin {
-		return nil, fmt.Errorf("stdin payload exceeds %d bytes", maxStdin)
+	if len(b) > maxInputBytes {
+		return nil, fmt.Errorf("stdin payload exceeds %d bytes", maxInputBytes)
 	}
 	return b, nil
 }
