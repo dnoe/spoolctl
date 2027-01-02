@@ -114,10 +114,13 @@ func runPull(args []string, out, errOut io.Writer) int {
 	sinkExt := fs.String("sink-ext", ".json", "File extension for --sink-dir")
 	sinkNoFsync := fs.Bool("sink-no-fsync", false, "Disable fsync before atomic rename in --sink-dir")
 	sinkSkipExisting := fs.Bool("sink-skip-if-exists", true, "Skip writing if target filename already exists in --sink-dir")
+	sinkReadyExt := fs.String("sink-dir-ready-ext", "", "Optional zero-byte trigger sidecar extension (e.g. .ready) written after --sink-dir placement")
+	sinkSMBRetries := fs.Int("sink-dir-smb-retries", 0, "Bounded retries (0-5) on transient SMB lock/rename errors in --sink-dir")
 	sinkSQL := fs.String("sink-sql", "", "Pure-Go SQL DSN (postgres://, mysql://, sqlserver://, sqlite://)")
 	sinkSQLDriver := fs.String("sink-sql-driver", "", "Optional SQL driver override (pgx, mysql, sqlserver, sqlite)")
 	sinkSQLTable := fs.String("sink-sql-table", "spoolhook_events", "Target SQL table name for --sink-sql")
 	sinkSQLAutoCreate := fs.Bool("sink-sql-auto-create", false, "Create target SQL table if missing")
+	sinkSQLStaging := fs.Bool("sink-sql-staging", false, "Enable ERP staging columns (staging_status='pending', payload_sha256) in --sink-sql")
 	allowInsecureSQL := fs.Bool("allow-insecure-sql", false, "Allow non-TLS remote SQL DSNs for --sink-sql (unsafe)")
 	conc := fs.Int("concurrency", 4, "Concurrent delivery workers")
 	waitSec := fs.Int("wait-sec", 20, "Long-poll wait seconds (0-25)")
@@ -189,6 +192,8 @@ func runPull(args []string, out, errOut io.Writer) int {
 			Extension:        *sinkExt,
 			DisableFsync:     *sinkNoFsync,
 			SkipIfExists:     *sinkSkipExisting,
+			ReadySidecarExt:  *sinkReadyExt,
+			SMBRetryCount:    *sinkSMBRetries,
 		})
 		if err != nil {
 			fmt.Fprintf(errOut, "pull --sink-dir error: %v\n", err)
@@ -202,6 +207,7 @@ func runPull(args []string, out, errOut io.Writer) int {
 			Driver:           *sinkSQLDriver,
 			Table:            *sinkSQLTable,
 			AutoCreate:       *sinkSQLAutoCreate,
+			StagingMode:      *sinkSQLStaging,
 			AllowInsecureSQL: *allowInsecureSQL,
 		})
 		if err != nil {

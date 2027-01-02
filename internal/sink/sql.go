@@ -3,8 +3,10 @@ package sink
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +31,7 @@ type SQLConfig struct {
 	Driver           string // optional: pgx | mysql | sqlserver | sqlite (auto-detected from DSN if omitted)
 	Table            string // default "spoolhook_events"
 	AutoCreate       bool
+	StagingMode      bool // adds staging_status='pending' and payload_sha256 columns for ERP staging pipelines
 	AllowInsecureSQL bool
 }
 
@@ -39,6 +42,7 @@ type SQLSink struct {
 	driver      string
 	table       string
 	quotedTable string
+	stagingMode bool
 }
 
 // NewSQLSink opens the SQL connection, optionally creates the target table, and verifies connectivity.
@@ -113,6 +117,7 @@ func NewSQLSink(ctx context.Context, cfg SQLConfig) (*SQLSink, error) {
 		driver:      driver,
 		table:       table,
 		quotedTable: quoteSQLTable(driver, table),
+		stagingMode: cfg.StagingMode,
 	}
 	if cfg.AutoCreate {
 		ddlCtx, ddlCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -139,7 +144,7 @@ func (s *SQLSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 	payloadText, payloadEncoding := encodePayloadForSQL(body)
 
 	query := s.insertQuery()
-	_, err = s.db.ExecContext(ctx, query,
+	args := []any{
 		meta.EventID,
 		meta.QueueID,
 		meta.OrderingKey,
@@ -150,7 +155,12 @@ func (s *SQLSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 		string(hdrBytes),
 		payloadText,
 		payloadEncoding,
-	)
+	}
+	if s.stagingMode {
+		sum := sha256.Sum256(body)
+		args = append(args, "pending", hex.EncodeToString(sum[:]))
+	}
+	_, err = s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		if s.driver == "sqlserver" && isMSSQLDuplicateKeyError(err) {
 			return nil
@@ -161,7 +171,33 @@ func (s *SQLSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 }
 
 func (s *SQLSink) insertQuery() string {
+	if s.stagingMode {
+		return buildStagingInsertQuery(s.driver, s.quotedTable)
+	}
 	return buildInsertQuery(s.driver, s.quotedTable)
+}
+
+func buildStagingInsertQuery(driver, quotedTable string) string {
+	switch driver {
+	case "pgx":
+		return fmt.Sprintf(`INSERT INTO %s (event_id, queue_id, ordering_key, dedupe_key, attempt_count, created_at_unix, received_at_utc, headers_json, payload, payload_encoding, staging_status, payload_sha256)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT (event_id) DO NOTHING`, quotedTable)
+	case "sqlite":
+		return fmt.Sprintf(`INSERT INTO %s (event_id, queue_id, ordering_key, dedupe_key, attempt_count, created_at_unix, received_at_utc, headers_json, payload, payload_encoding, staging_status, payload_sha256)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(event_id) DO NOTHING`, quotedTable)
+	case "mysql":
+		return fmt.Sprintf(`INSERT INTO %s (event_id, queue_id, ordering_key, dedupe_key, attempt_count, created_at_unix, received_at_utc, headers_json, payload, payload_encoding, staging_status, payload_sha256)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE event_id = event_id`, quotedTable)
+	case "sqlserver":
+		return fmt.Sprintf(`IF NOT EXISTS (SELECT 1 FROM %s WITH (UPDLOCK, HOLDLOCK) WHERE event_id = @p1)
+INSERT INTO %s (event_id, queue_id, ordering_key, dedupe_key, attempt_count, created_at_unix, received_at_utc, headers_json, payload, payload_encoding, staging_status, payload_sha256)
+VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12)`, quotedTable, quotedTable)
+	default:
+		return ""
+	}
 }
 
 func buildInsertQuery(driver, quotedTable string) string {
@@ -241,12 +277,85 @@ func (s *SQLSink) DB() *sql.DB {
 }
 
 func (s *SQLSink) ensureTable(ctx context.Context) error {
-	ddl := buildCreateTableDDL(s.driver, s.table, s.quotedTable)
+	var ddl string
+	if s.stagingMode {
+		ddl = buildStagingCreateTableDDL(s.driver, s.table, s.quotedTable)
+	} else {
+		ddl = buildCreateTableDDL(s.driver, s.table, s.quotedTable)
+	}
 	if ddl == "" {
 		return fmt.Errorf("unsupported SQL driver %q", s.driver)
 	}
 	_, err := s.db.ExecContext(ctx, ddl)
 	return err
+}
+
+func buildStagingCreateTableDDL(driver, rawTable, quotedTable string) string {
+	switch driver {
+	case "pgx":
+		return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+	event_id VARCHAR(128) PRIMARY KEY,
+	queue_id VARCHAR(128) NOT NULL,
+	ordering_key VARCHAR(512) NOT NULL DEFAULT '',
+	dedupe_key TEXT NOT NULL DEFAULT '',
+	attempt_count INTEGER NOT NULL DEFAULT 1,
+	created_at_unix BIGINT NOT NULL,
+	received_at_utc VARCHAR(64) NOT NULL,
+	headers_json JSONB NOT NULL,
+	payload TEXT NOT NULL,
+	payload_encoding VARCHAR(16) NOT NULL DEFAULT 'utf8',
+	staging_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+	payload_sha256 VARCHAR(64) NOT NULL DEFAULT ''
+)`, quotedTable)
+	case "sqlite":
+		return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+	event_id TEXT PRIMARY KEY,
+	queue_id TEXT NOT NULL,
+	ordering_key TEXT NOT NULL DEFAULT '',
+	dedupe_key TEXT NOT NULL DEFAULT '',
+	attempt_count INTEGER NOT NULL DEFAULT 1,
+	created_at_unix INTEGER NOT NULL,
+	received_at_utc TEXT NOT NULL,
+	headers_json TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	payload_encoding TEXT NOT NULL DEFAULT 'utf8',
+	staging_status TEXT NOT NULL DEFAULT 'pending',
+	payload_sha256 TEXT NOT NULL DEFAULT ''
+)`, quotedTable)
+	case "mysql":
+		return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+	event_id VARCHAR(128) PRIMARY KEY,
+	queue_id VARCHAR(128) NOT NULL,
+	ordering_key VARCHAR(512) NOT NULL DEFAULT '',
+	dedupe_key TEXT NOT NULL,
+	attempt_count INT NOT NULL DEFAULT 1,
+	created_at_unix BIGINT NOT NULL,
+	received_at_utc VARCHAR(64) NOT NULL,
+	headers_json TEXT NOT NULL,
+	payload LONGTEXT NOT NULL,
+	payload_encoding VARCHAR(16) NOT NULL DEFAULT 'utf8',
+	staging_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+	payload_sha256 VARCHAR(64) NOT NULL DEFAULT ''
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`, quotedTable)
+	case "sqlserver":
+		return fmt.Sprintf(`IF OBJECT_ID(N'%s', N'U') IS NULL
+CREATE TABLE %s (
+	event_id NVARCHAR(128) PRIMARY KEY,
+	queue_id NVARCHAR(128) NOT NULL,
+	ordering_key NVARCHAR(512) NOT NULL DEFAULT '',
+	dedupe_key NVARCHAR(MAX) NOT NULL DEFAULT '',
+	attempt_count INT NOT NULL DEFAULT 1,
+	created_at_unix BIGINT NOT NULL,
+	received_at_utc NVARCHAR(64) NOT NULL,
+	headers_json NVARCHAR(MAX) NOT NULL,
+	payload NVARCHAR(MAX) NOT NULL,
+	payload_encoding NVARCHAR(16) NOT NULL DEFAULT 'utf8',
+	staging_status NVARCHAR(32) NOT NULL DEFAULT 'pending',
+	payload_sha256 NVARCHAR(64) NOT NULL DEFAULT ''
+)`, rawTable, quotedTable)
+	default:
+		return ""
+	}
 }
 
 func buildCreateTableDDL(driver, rawTable, quotedTable string) string {

@@ -27,6 +27,8 @@ type DirConfig struct {
 	Dir              string
 	FilenameTemplate string // default "{timestamp_ms}_{event_id}{ext}"
 	Extension        string // default ".json"
+	ReadySidecarExt  string // optional zero-byte trigger sidecar written atomically after payload (e.g. ".ready")
+	SMBRetryCount    int    // optional bounded retries on transient SMB lock/rename errors (0..5)
 	DisableFsync     bool
 	SkipIfExists     bool
 	StaleTempAge     time.Duration // default 1h; startup sweep only removes .spool-*.tmp older than this
@@ -35,15 +37,17 @@ type DirConfig struct {
 
 // DirSink writes each event payload atomically into a local directory without partial reads.
 type DirSink struct {
-	absDir       string
-	tmpDir       string
-	tmpl         string
-	ext          string
-	fsync        bool
-	skipIfExists bool
-	now          func() time.Time
-	skipMu       sync.Mutex
-	linkFn       func(oldname, newname string) error
+	absDir          string
+	tmpDir          string
+	tmpl            string
+	ext             string
+	readySidecarExt string
+	smbRetryCount   int
+	fsync           bool
+	skipIfExists    bool
+	now             func() time.Time
+	skipMu          sync.Mutex
+	linkFn          func(oldname, newname string) error
 }
 
 // NewDirSink validates configuration, ensures Dir and staging dir exist, sweeps stale temp files, and constructs a DirSink.
@@ -94,15 +98,34 @@ func NewDirSink(cfg DirConfig) (*DirSink, error) {
 	if tmpl == "" {
 		tmpl = "{timestamp_ms}_{event_id}{ext}"
 	}
+	readyExt := strings.TrimSpace(cfg.ReadySidecarExt)
+	if readyExt != "" {
+		if strings.Contains(readyExt, "..") || strings.ContainsAny(readyExt, "/\\:\x00") {
+			return nil, fmt.Errorf("invalid ready sidecar extension %q", cfg.ReadySidecarExt)
+		}
+		if !strings.HasPrefix(readyExt, ".") {
+			readyExt = "." + readyExt
+		}
+		readyExt = sanitizePathToken(readyExt)
+	}
+	retries := cfg.SMBRetryCount
+	if retries < 0 {
+		retries = 0
+	}
+	if retries > 5 {
+		retries = 5
+	}
 	return &DirSink{
-		absDir:       absDir,
-		tmpDir:       tmpDir,
-		tmpl:         tmpl,
-		ext:          ext,
-		fsync:        !cfg.DisableFsync,
-		skipIfExists: cfg.SkipIfExists,
-		now:          nowFn,
-		linkFn:       os.Link,
+		absDir:          absDir,
+		tmpDir:          tmpDir,
+		tmpl:            tmpl,
+		ext:             ext,
+		readySidecarExt: readyExt,
+		smbRetryCount:   retries,
+		fsync:           !cfg.DisableFsync,
+		skipIfExists:    cfg.SkipIfExists,
+		now:             nowFn,
+		linkFn:          os.Link,
 	}, nil
 }
 
@@ -224,10 +247,32 @@ func (d *DirSink) Deliver(ctx context.Context, meta EventMeta, body []byte) erro
 		return nil
 	}
 
-	if rErr := os.Rename(tmpName, target); rErr != nil {
+	var rErr error
+	for attempt := 0; attempt <= d.smbRetryCount; attempt++ {
+		rErr = os.Rename(tmpName, target)
+		if rErr == nil {
+			break
+		}
+		if attempt < d.smbRetryCount {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * 25 * time.Millisecond):
+			}
+		}
+	}
+	if rErr != nil {
 		return fmt.Errorf("rename temp file to %q: %w", target, rErr)
 	}
 	cleanup = false
+	if d.readySidecarExt != "" {
+		sidecar := target + d.readySidecarExt
+		if sf, sErr := os.OpenFile(sidecar, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640); sErr == nil {
+			_ = sf.Close()
+		} else {
+			return fmt.Errorf("write ready sidecar %q: %w", sidecar, sErr)
+		}
+	}
 	if d.fsync {
 		if sErr := syncDir(d.absDir); sErr != nil {
 			return fmt.Errorf("fsync sink directory: %w", sErr)
